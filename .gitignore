@@ -1,0 +1,28 @@
+# Dados locais, bancos SQLite de teste e relatórios gerados (LGPD / Privacidade)
+dados_locais/
+dist/dados_locais/
+relatorios_pdf/
+dist/relatorios_pdf/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python cache e builds temporários
+__pycache__/
+*.py[cod]
+build/
+*.log
+
+# Node / Mobile APK dependências locais
+mobile_apk/node_modules/
+
+# Segredos e variáveis de ambiente
+.env
+.env.*
+*.key
+*.pem
+
+# Sistema operacional
+Thumbs.db
+desktop.ini
+.DS_Store

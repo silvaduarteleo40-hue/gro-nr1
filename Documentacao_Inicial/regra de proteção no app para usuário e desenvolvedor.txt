@@ -1,0 +1,38 @@
+Revise o app antes de finalizar e poder entregar para o cliente. O objetivo é não ter problema com a LGPD (lei de dados) nem com o Código de Defesa do Consumidor.
+
+Primeiro leia o projeto inteiro (código, telas, textos do site, dependências e configuração). Não mude nada ainda.
+
+Depois confira cada item abaixo e me devolva uma tabela com: item, situação (OK / FALTA / NÃO SE APLICA), onde está no código e o que fazer.
+
+1. Caixinha para aceitar os termos de uso e a política de privacidade no cadastro (desmarcada por padrão).
+2. Registro de quando a pessoa aceitou (data, hora e versão dos termos).
+3. Conferência da idade de quem usa o app.
+4. Consentimento de um dos pais antes de coletar dado de criança.
+5. Consentimento separado para mandar marketing (não junto com os termos).
+6. Só coletar o dado que o app realmente usa; apontar campos que sobram.
+7. Rastreadores e cookies bloqueados até a pessoa aceitar.
+8. Lista das bibliotecas, SDKs, analytics e rastreadores de terceiros que o app usa e que dado cada um recebe.
+9. Dado de usuário não é usado para treinar IA sem autorização.
+10. A pessoa consegue baixar e apagar os próprios dados.
+11. Senhas guardadas com hash e chaves de API fora do código e do navegador.
+12. Plano para vazamento: avisar a ANPD e os usuários afetados.
+13. Aviso claro de renovação automática antes de cobrar.
+14. Cancelar a assinatura é tão fácil quanto assinar.
+15. Política de reembolso com sete dias de arrependimento.
+16. Nenhuma taxa escondida no preço.
+17. Nenhuma avaliação ou depoimento falso.
+18. Nenhuma promessa que o app não consegue provar.
+19. Nenhum selo de segurança que o app não tem (ex.: SOC 2, ISO).
+20. Nenhuma promessa de tempo no ar (uptime) que não dá para cumprir.
+21. Licenças de código aberto das dependências compatíveis com o uso.
+22. Contrato de tratamento de dados com os fornecedores (hospedagem, banco, e-mail, pagamento, IA).
+23. Página com a lista das empresas que recebem dados dos usuários.
+24. Canal para denúncia de conteúdo e de direito autoral.
+25. Contato de privacidade (encarregado de dados) publicado.
+26. CNPJ, endereço e contato da empresa no site.
+
+Depois da tabela:
+- Corrija sozinho o que é código (itens que dá para resolver no app), um de cada vez, e me mostre o que mudou.
+- Para o que é texto (termos, política de privacidade, reembolso), escreva um rascunho em português simples com os dados reais do app e marque com [PREENCHER] o que só eu sei (CNPJ, endereço, e-mail).
+- Para o que depende de contrato ou de advogado, só liste e diga por quê.
+- Não invente dado da empresa, selo, número ou depoimento.

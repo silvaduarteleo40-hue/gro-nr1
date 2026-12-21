@@ -1,0 +1,45 @@
+name: Build Android APK (FGS GRO NR-1)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile_apk
+
+    steps:
+      - name: Checkout codigo
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Configurar Java 17 (exigido pelo Capacitor Android)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Instalar dependencias e gerar bundle web
+        run: |
+          npm install
+          npm run build
+
+      - name: Gerar projeto Android via Capacitor e compilar APK debug
+        run: |
+          npx cap add android
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Publicar artefato APK para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: FGS_GRO_NR1_Campo_APK
+          path: mobile_apk/android/app/build/outputs/apk/debug/app-debug.apk
