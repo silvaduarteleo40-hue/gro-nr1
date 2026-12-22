@@ -3,7 +3,7 @@ import sys
 
 APP_NAME = "GRO NR-1"
 APP_TITLE = "GRO NR-1 — Gerenciamento de Riscos Ocupacionais"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 LGPD_TERMS_VERSION = "2.0 (18/12/2026)"
 
 # Paleta 60% / 30% / 10%

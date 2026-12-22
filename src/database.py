@@ -9,7 +9,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from src.config import DB_PATH, LGPD_TERMS_VERSION
 from src.security import compute_file_sha256, hash_password, verify_password
-from src.seed_nr1 import DEFAULT_NR1_BLOCKS
+from src.seed_nr1 import AUXILIARY_NR_TEMPLATES, DEFAULT_NR1_BLOCKS
 
 SYNCABLE_TABLES = (
     "users",
@@ -83,6 +83,10 @@ class Database:
                 conn.execute("ALTER TABLE inspections ADD COLUMN return_visit_date TEXT DEFAULT ''")
             if "return_visit_id" not in insp_cols_ret:
                 conn.execute("ALTER TABLE inspections ADD COLUMN return_visit_id INTEGER")
+
+            blk_cols = [r["name"] for r in conn.execute("PRAGMA table_info(checklist_blocks)").fetchall()]
+            if "is_default" not in blk_cols:
+                conn.execute("ALTER TABLE checklist_blocks ADD COLUMN is_default INTEGER NOT NULL DEFAULT 1")
 
             # Colunas de sincronização híbrida (Nuvem Supabase + Wi-Fi Local) em todas as tabelas sincronizáveis
             for tbl in SYNCABLE_TABLES:
@@ -205,7 +209,16 @@ class Database:
                     title TEXT NOT NULL,
                     description TEXT DEFAULT '',
                     sort_order INTEGER NOT NULL,
+                    is_default INTEGER NOT NULL DEFAULT 1,
                     active INTEGER NOT NULL DEFAULT 1
+                );
+
+                CREATE TABLE IF NOT EXISTS inspection_extra_blocks (
+                    inspection_id INTEGER NOT NULL,
+                    block_id INTEGER NOT NULL,
+                    PRIMARY KEY (inspection_id, block_id),
+                    FOREIGN KEY (inspection_id) REFERENCES inspections(id) ON DELETE CASCADE,
+                    FOREIGN KEY (block_id) REFERENCES checklist_blocks(id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS checklist_items (
@@ -311,6 +324,56 @@ class Database:
                     captured_at TEXT NOT NULL,
                     FOREIGN KEY (inspection_id) REFERENCES inspections(id) ON DELETE CASCADE,
                     FOREIGN KEY (item_id) REFERENCES checklist_items(id)
+                );
+
+                -- Plano de Acao importado do sistema SGG por empresa cliente
+                CREATE TABLE IF NOT EXISTS client_sgg_actions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_id INTEGER,
+                    client_name TEXT NOT NULL,
+                    action_code TEXT NOT NULL,
+                    action_type TEXT NOT NULL DEFAULT 'Ação',
+                    description TEXT NOT NULL,
+                    immediate TEXT NOT NULL DEFAULT 'N',
+                    schedule_text TEXT DEFAULT '',
+                    priority TEXT DEFAULT 'Média',
+                    responsible TEXT DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    imported_at TEXT NOT NULL,
+                    FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS inspection_sgg_answers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    inspection_id INTEGER NOT NULL,
+                    sgg_action_id INTEGER NOT NULL,
+                    status TEXT DEFAULT ''
+                        CHECK (status IN ('', 'CONFORME', 'NAO_CONFORME', 'PARCIAL', 'NA')),
+                    observation TEXT DEFAULT '',
+                    action_description TEXT DEFAULT '',
+                    action_responsible TEXT DEFAULT '',
+                    action_deadline TEXT DEFAULT '',
+                    action_status TEXT DEFAULT 'PENDENTE'
+                        CHECK (action_status IN ('PENDENTE', 'EM_ANDAMENTO', 'FINALIZADA')),
+                    action_completed_at TEXT DEFAULT '',
+                    answered_at TEXT DEFAULT '',
+                    UNIQUE(inspection_id, sgg_action_id),
+                    FOREIGN KEY (inspection_id) REFERENCES inspections(id) ON DELETE CASCADE,
+                    FOREIGN KEY (sgg_action_id) REFERENCES client_sgg_actions(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS inspection_sgg_photos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    inspection_id INTEGER NOT NULL,
+                    sgg_action_id INTEGER NOT NULL,
+                    file_path TEXT NOT NULL,
+                    caption TEXT DEFAULT '',
+                    sector TEXT DEFAULT '',
+                    captured_at TEXT NOT NULL,
+                    file_hash TEXT DEFAULT '',
+                    file_size INTEGER DEFAULT 0,
+                    FOREIGN KEY (inspection_id) REFERENCES inspections(id) ON DELETE CASCADE,
+                    FOREIGN KEY (sgg_action_id) REFERENCES client_sgg_actions(id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS sync_state (
@@ -578,14 +641,153 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # ==================== CHECKLIST NR-1 ====================
-    def list_blocks(self, only_active: bool = False) -> List[Dict[str, Any]]:
-        q = "SELECT * FROM checklist_blocks"
+    # ==================== CHECKLIST NR-1 E BLOCOS AUXILIARES ====================
+    def list_blocks(self, only_active: bool = False, only_auxiliary: bool = False) -> List[Dict[str, Any]]:
+        clauses = []
         if only_active:
-            q += " WHERE active = 1"
-        q += " ORDER BY sort_order, id"
+            clauses.append("active = 1")
+        if only_auxiliary:
+            clauses.append("is_default = 0")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        q = f"SELECT * FROM checklist_blocks {where_sql} ORDER BY is_default DESC, sort_order ASC, id ASC"
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(q).fetchall()]
+
+    def create_checklist_block(
+        self,
+        code: str,
+        title: str,
+        description: str,
+        is_default: bool,
+        actor: Dict[str, Any],
+    ) -> int:
+        clean_code = code.strip().upper().replace(" ", "")
+        now_utc = _now_utc_iso()
+        with self._connect() as conn:
+            dev_id = self._ensure_sync_state(conn)
+            max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM checklist_blocks").fetchone()[0]
+            cur = conn.execute(
+                """
+                INSERT INTO checklist_blocks (
+                    code, title, description, sort_order, is_default, active,
+                    sync_uuid, updated_at, sync_status, origin_device_id
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'PENDING', ?)
+                """,
+                (
+                    clean_code,
+                    title.strip(),
+                    description.strip(),
+                    max_order + 1,
+                    1 if is_default else 0,
+                    _new_uuid(),
+                    now_utc,
+                    dev_id,
+                ),
+            )
+            bid = cur.lastrowid
+        kind_lbl = "Padrão" if is_default else "Auxiliar"
+        self.log_action(actor["id"], actor["username"], "CHECKLIST_NOVO_BLOCO", f"Criou bloco [{clean_code}] ({kind_lbl}): {title.strip()}.")
+        return bid
+
+    def update_checklist_block(
+        self,
+        block_id: int,
+        title: str,
+        description: str,
+        is_default: bool,
+        active: bool,
+        actor: Dict[str, Any],
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE checklist_blocks
+                SET title = ?, description = ?, is_default = ?, active = ?,
+                    updated_at = ?, sync_status = 'PENDING'
+                WHERE id = ?
+                """,
+                (title.strip(), description.strip(), 1 if is_default else 0, 1 if active else 0, _now_utc_iso(), block_id),
+            )
+        self.log_action(actor["id"], actor["username"], "CHECKLIST_EDITAR_BLOCO", f"Atualizou bloco ID {block_id} ('{title.strip()}').")
+
+    def seed_auxiliary_nr_templates(self, actor: Dict[str, Any]) -> int:
+        """Insere os modelos prontos de NR-10, NR-12, NR-23 e NR-35 como blocos auxiliares sem duplicar."""
+        added_blocks = 0
+        now_utc = _now_utc_iso()
+        with self._connect() as conn:
+            dev_id = self._ensure_sync_state(conn)
+            max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM checklist_blocks").fetchone()[0]
+            for tpl in AUXILIARY_NR_TEMPLATES:
+                exists = conn.execute("SELECT id FROM checklist_blocks WHERE UPPER(code) = UPPER(?)", (tpl["code"],)).fetchone()
+                if exists:
+                    continue
+                max_order += 1
+                cur = conn.execute(
+                    """
+                    INSERT INTO checklist_blocks (
+                        code, title, description, sort_order, is_default, active,
+                        sync_uuid, updated_at, sync_status, origin_device_id
+                    ) VALUES (?, ?, ?, ?, 0, 1, ?, ?, 'PENDING', ?)
+                    """,
+                    (tpl["code"], tpl["title"], tpl["description"], max_order, _new_uuid(), now_utc, dev_id),
+                )
+                bid = cur.lastrowid
+                for i_idx, (icode, question) in enumerate(tpl["items"], start=1):
+                    conn.execute(
+                        """
+                        INSERT INTO checklist_items (
+                            block_id, item_code, question, sort_order, active,
+                            sync_uuid, updated_at, sync_status, origin_device_id
+                        ) VALUES (?, ?, ?, ?, 1, ?, ?, 'PENDING', ?)
+                        """,
+                        (bid, icode, question, i_idx, _new_uuid(), now_utc, dev_id),
+                    )
+                added_blocks += 1
+        if added_blocks:
+            self.log_action(actor["id"], actor["username"], "CHECKLIST_MODELOS_NR", f"Carregou {added_blocks} blocos auxiliares (NR-10/12/23/35).")
+        return added_blocks
+
+    def get_inspection_extra_block_ids(self, inspection_id: int) -> List[int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT block_id FROM inspection_extra_blocks WHERE inspection_id = ?",
+                (inspection_id,),
+            ).fetchall()
+            return [r["block_id"] for r in rows]
+
+    def set_inspection_extra_blocks(self, inspection_id: int, block_ids: List[int], actor: Dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM inspection_extra_blocks WHERE inspection_id = ?", (inspection_id,))
+            for bid in sorted(set(block_ids)):
+                conn.execute(
+                    "INSERT OR IGNORE INTO inspection_extra_blocks (inspection_id, block_id) VALUES (?, ?)",
+                    (inspection_id, int(bid)),
+                )
+            conn.execute("UPDATE inspections SET updated_at = ? WHERE id = ?", (_now_utc_iso(), inspection_id))
+        self.log_action(
+            actor["id"],
+            actor["username"],
+            "INSPECAO_BLOCOS_AUX",
+            f"Atualizou blocos auxiliares da inspeção #{inspection_id} ({len(set(block_ids))} blocos selecionados).",
+        )
+
+    def get_checklist_sequence_for_inspection(self, inspection_id: int) -> List[Dict[str, Any]]:
+        """Retorna itens ativos dos blocos Padrão (is_default=1) + Auxiliares selecionados para esta inspeção."""
+        sql = """
+            SELECT ci.id, ci.block_id, ci.item_code, ci.question, ci.sort_order,
+                   cb.code AS block_code, cb.title AS block_title, cb.is_default
+            FROM checklist_items ci
+            JOIN checklist_blocks cb ON cb.id = ci.block_id
+            WHERE ci.active = 1
+              AND cb.active = 1
+              AND (
+                    cb.is_default = 1
+                    OR cb.id IN (SELECT block_id FROM inspection_extra_blocks WHERE inspection_id = ?)
+                  )
+            ORDER BY cb.is_default DESC, cb.sort_order ASC, ci.sort_order ASC, ci.id ASC
+        """
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, (inspection_id,)).fetchall()]
 
     def list_items_by_block(self, block_id: int, only_active: bool = False) -> List[Dict[str, Any]]:
         q = "SELECT * FROM checklist_items WHERE block_id = ?"
@@ -1567,3 +1769,228 @@ class Database:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM sync_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]
+
+    # ==================== PLANO DE AÇÃO IMPORTADO DO SGG ====================
+    def import_sgg_actions_for_client(
+        self,
+        client_name: str,
+        actions: List[Dict[str, Any]],
+        actor: Dict[str, Any],
+        client_id: Optional[int] = None,
+        replace_existing: bool = True,
+    ) -> int:
+        cname = client_name.strip()
+        now = _now_iso()
+        with self._connect() as conn:
+            if client_id is None:
+                row = conn.execute("SELECT id FROM clients WHERE LOWER(name) = LOWER(?) LIMIT 1", (cname,)).fetchone()
+                if row:
+                    client_id = row["id"]
+
+            if replace_existing:
+                if client_id is not None:
+                    conn.execute(
+                        "UPDATE client_sgg_actions SET active = 0 WHERE client_id = ? OR LOWER(client_name) = LOWER(?)",
+                        (client_id, cname),
+                    )
+                else:
+                    conn.execute("UPDATE client_sgg_actions SET active = 0 WHERE LOWER(client_name) = LOWER(?)", (cname,))
+
+            count = 0
+            for act in actions:
+                conn.execute(
+                    """
+                    INSERT INTO client_sgg_actions (
+                        client_id, client_name, action_code, action_type, description,
+                        immediate, schedule_text, priority, responsible, active, imported_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (
+                        client_id,
+                        cname,
+                        act.get("action_code", f"SGG-{count+1:02d}"),
+                        act.get("action_type", "Ação"),
+                        act.get("description", "").strip(),
+                        act.get("immediate", "N"),
+                        act.get("schedule_text", ""),
+                        act.get("priority", "Média"),
+                        act.get("responsible", "") or cname,
+                        now,
+                    ),
+                )
+                count += 1
+
+        self.log_action(
+            actor["id"],
+            actor["username"],
+            "IMPORTAR_SGG",
+            f"Importou {count} ações do SGG para o cliente '{cname}'.",
+        )
+        return count
+
+    def list_sgg_actions_for_client(
+        self,
+        client_name: str,
+        client_id: Optional[int] = None,
+        only_active: bool = True,
+    ) -> List[Dict[str, Any]]:
+        cname = (client_name or "").strip()
+        act_clause = "AND active = 1" if only_active else ""
+        with self._connect() as conn:
+            if client_id is not None:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM client_sgg_actions
+                    WHERE (client_id = ? OR LOWER(client_name) = LOWER(?)) {act_clause}
+                    ORDER BY id ASC
+                    """,
+                    (client_id, cname),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM client_sgg_actions
+                    WHERE LOWER(client_name) = LOWER(?) {act_clause}
+                    ORDER BY id ASC
+                    """,
+                    (cname,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_inspection_sgg_answers_map(self, inspection_id: int) -> Dict[int, Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM inspection_sgg_answers WHERE inspection_id = ?",
+                (inspection_id,),
+            ).fetchall()
+            return {r["sgg_action_id"]: dict(r) for r in rows}
+
+    def save_inspection_sgg_answer(
+        self,
+        inspection_id: int,
+        sgg_action_id: int,
+        status: str,
+        observation: str,
+        action_description: str,
+        action_responsible: str,
+        action_deadline: str,
+        action_status: str,
+        action_completed_at: str = "",
+    ) -> None:
+        now = _now_iso()
+        completed_at = action_completed_at.strip()
+        if action_status == "FINALIZADA" and not completed_at:
+            completed_at = datetime.now().strftime("%d/%m/%Y %H:%M")
+        elif action_status != "FINALIZADA":
+            completed_at = ""
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO inspection_sgg_answers (
+                    inspection_id, sgg_action_id, status, observation,
+                    action_description, action_responsible, action_deadline,
+                    action_status, action_completed_at, answered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(inspection_id, sgg_action_id) DO UPDATE SET
+                    status = excluded.status,
+                    observation = excluded.observation,
+                    action_description = excluded.action_description,
+                    action_responsible = excluded.action_responsible,
+                    action_deadline = excluded.action_deadline,
+                    action_status = excluded.action_status,
+                    action_completed_at = excluded.action_completed_at,
+                    answered_at = excluded.answered_at
+                """,
+                (
+                    inspection_id,
+                    sgg_action_id,
+                    status,
+                    observation.strip(),
+                    action_description.strip(),
+                    action_responsible.strip(),
+                    action_deadline.strip(),
+                    action_status,
+                    completed_at,
+                    now,
+                ),
+            )
+            conn.execute("UPDATE inspections SET updated_at = ? WHERE id = ?", (_now_utc_iso(), inspection_id))
+
+    def update_sgg_answer_action_status(self, answer_id: int, new_status: str, actor: Dict[str, Any]) -> None:
+        if new_status not in ("PENDENTE", "EM_ANDAMENTO", "FINALIZADA"):
+            return
+        completed_at = datetime.now().strftime("%d/%m/%Y %H:%M") if new_status == "FINALIZADA" else ""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE inspection_sgg_answers SET action_status = ?, action_completed_at = ? WHERE id = ?",
+                (new_status, completed_at, answer_id),
+            )
+        self.log_action(actor["id"], actor["username"], "ATUALIZAR_ACAO_SGG", f"Ação SGG #{answer_id} alterada para {new_status}.")
+
+    def add_inspection_sgg_photo(
+        self,
+        inspection_id: int,
+        sgg_action_id: int,
+        file_path: str,
+        caption: str = "",
+        sector: str = "",
+        captured_at: str = "",
+        actor: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        file_hash = compute_file_sha256(file_path)
+        file_size = os.path.getsize(file_path) if file_path and os.path.isfile(file_path) else 0
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO inspection_sgg_photos (
+                    inspection_id, sgg_action_id, file_path, caption, sector, captured_at, file_hash, file_size
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    inspection_id,
+                    sgg_action_id,
+                    file_path,
+                    caption.strip(),
+                    sector.strip(),
+                    captured_at or _now_iso(),
+                    file_hash,
+                    file_size,
+                ),
+            )
+            pid = cur.lastrowid
+        if actor:
+            self.log_action(actor["id"], actor["username"], "ANEXAR_FOTO_SGG", f"Foto SGG #{pid} na inspeção #{inspection_id}.")
+        return pid
+
+    def list_inspection_sgg_photos(self, inspection_id: int, sgg_action_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if sgg_action_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM inspection_sgg_photos WHERE inspection_id = ? AND sgg_action_id = ? ORDER BY id ASC",
+                    (inspection_id, sgg_action_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM inspection_sgg_photos WHERE inspection_id = ? ORDER BY sgg_action_id ASC, id ASC",
+                    (inspection_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_sgg_photo_caption(self, photo_id: int, caption: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE inspection_sgg_photos SET caption = ? WHERE id = ?", (caption.strip(), photo_id))
+
+    def delete_inspection_sgg_photo(self, photo_id: int, actor: Optional[Dict[str, Any]] = None) -> None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT inspection_id, file_path FROM inspection_sgg_photos WHERE id = ?", (photo_id,)).fetchone()
+            if not row:
+                return
+            conn.execute("DELETE FROM inspection_sgg_photos WHERE id = ?", (photo_id,))
+        if row["file_path"] and os.path.isfile(row["file_path"]):
+            try:
+                os.remove(row["file_path"])
+            except OSError:
+                pass
+        if actor:
+            self.log_action(actor["id"], actor["username"], "REMOVER_FOTO_SGG", f"Removeu foto SGG #{photo_id}.")

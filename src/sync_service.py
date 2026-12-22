@@ -84,8 +84,8 @@ def build_field_package(db: Database, inspector_username: Optional[str] = None) 
         blocks = [
             dict(r)
             for r in conn.execute(
-                "SELECT sync_uuid, code, title, description, sort_order, active, updated_at "
-                "FROM checklist_blocks WHERE active = 1 ORDER BY sort_order, id"
+                "SELECT sync_uuid, code, title, description, sort_order, is_default, active, updated_at "
+                "FROM checklist_blocks WHERE active = 1 ORDER BY is_default DESC, sort_order, id"
             ).fetchall()
         ]
 
@@ -143,8 +143,26 @@ def build_field_package(db: Database, inspector_username: Optional[str] = None) 
             ).fetchall()
         ]
 
+        sgg_actions = [
+            {
+                "sync_uuid": f"sgg-{r['id']}",
+                "sgg_action_id": r["id"],
+                "client_name": r["client_name"],
+                "action_code": r["action_code"],
+                "action_type": r["action_type"],
+                "description": r["description"],
+                "immediate": r["immediate"],
+                "schedule_text": r["schedule_text"],
+                "priority": r["priority"],
+                "responsible": r["responsible"],
+            }
+            for r in conn.execute(
+                "SELECT * FROM client_sgg_actions WHERE active = 1 ORDER BY id ASC"
+            ).fetchall()
+        ]
+
     return {
-        "protocol_version": "1.0",
+        "protocol_version": "1.1",
         "generated_at": _now_utc_iso(),
         "pc_device_id": state.get("device_id", ""),
         "inspector_sync_uuid": inspector_sync_uuid or "",
@@ -154,6 +172,7 @@ def build_field_package(db: Database, inspector_username: Optional[str] = None) 
         "checklist_items": items,
         "clients": clients,
         "scheduled_visits": visits,
+        "client_sgg_actions": sgg_actions,
     }
 
 
@@ -175,6 +194,7 @@ def apply_incoming_payload(
         "scheduled_visits": [],
         "inspections": [],
         "inspection_answers": [],
+        "inspection_sgg_answers": [],
         "inspection_photos": [],
     }
     now_utc = _now_utc_iso()
@@ -194,6 +214,11 @@ def apply_incoming_payload(
         fallback_user = conn.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1").fetchone()
         fallback_user_id = fallback_user["id"] if fallback_user else None
 
+        block_by_uuid = {
+            r["sync_uuid"]: r["id"]
+            for r in conn.execute("SELECT id, sync_uuid FROM checklist_blocks").fetchall()
+            if r["sync_uuid"]
+        }
         item_by_uuid = {
             r["sync_uuid"]: r["id"]
             for r in conn.execute("SELECT id, sync_uuid FROM checklist_items").fetchall()
@@ -263,7 +288,7 @@ def apply_incoming_payload(
                             status = ?, inspector_sig_name = ?, inspector_sig_role = ?,
                             inspector_sig_doc = ?, inspector_signed_at = ?, inspector_sig_hash = ?,
                             client_sig_name = ?, client_sig_role = ?, client_sig_doc = ?,
-                            client_signed_at = ?, client_sig_hash = ?,
+                            client_signed_at = ?, client_sig_hash = ?, return_visit_date = ?,
                             updated_at = ?, sync_status = 'SYNCED', synced_at = ?
                         WHERE id = ?
                         """,
@@ -283,6 +308,7 @@ def apply_incoming_payload(
                             (ins.get("client_sig_doc") or "").strip(),
                             (ins.get("client_signed_at") or "").strip(),
                             (ins.get("client_sig_hash") or "").strip(),
+                            (ins.get("return_visit_date") or "").strip(),
                             inc_ts,
                             now_utc,
                             existing["id"],
@@ -298,8 +324,9 @@ def apply_incoming_payload(
                         visit_date, date_locked, scope_notes, inspector_id, status,
                         inspector_sig_name, inspector_sig_role, inspector_sig_doc, inspector_signed_at, inspector_sig_hash,
                         client_sig_name, client_sig_role, client_sig_doc, client_signed_at, client_sig_hash,
+                        return_visit_date,
                         created_at, updated_at, sync_uuid, sync_status, synced_at, origin_device_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', ?, ?)
                     """,
                     (
                         visit_id,
@@ -322,6 +349,7 @@ def apply_incoming_payload(
                         (ins.get("client_sig_doc") or "").strip(),
                         (ins.get("client_signed_at") or "").strip(),
                         (ins.get("client_sig_hash") or "").strip(),
+                        (ins.get("return_visit_date") or "").strip(),
                         (ins.get("created_at") or _now_iso()).strip(),
                         inc_ts,
                         suuid,
@@ -331,6 +359,18 @@ def apply_incoming_payload(
                 )
                 insp_by_uuid[suuid] = cur.lastrowid
                 total_applied += 1
+            # Blocos auxiliares (Outras NRs) ativados em campo para esta inspecao
+            extra_uuids = ins.get("extra_block_sync_uuids")
+            if isinstance(extra_uuids, list):
+                cur_insp_id = insp_by_uuid[suuid]
+                conn.execute("DELETE FROM inspection_extra_blocks WHERE inspection_id = ?", (cur_insp_id,))
+                for buuid in extra_uuids:
+                    bid = block_by_uuid.get((buuid or "").strip())
+                    if bid:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO inspection_extra_blocks (inspection_id, block_id) VALUES (?, ?)",
+                            (cur_insp_id, bid),
+                        )
             confirmed["inspections"].append(suuid)
 
         # 3. Respostas do checklist
@@ -406,6 +446,52 @@ def apply_incoming_payload(
                 )
                 total_applied += 1
             confirmed["inspection_answers"].append(suuid)
+
+        # 3.5. Respostas de auditoria do Plano de Acao SGG vindas do campo
+        for sa in payload.get("inspection_sgg_answers", []):
+            suuid = (sa.get("sync_uuid") or "").strip()
+            insp_id = insp_by_uuid.get((sa.get("inspection_sync_uuid") or "").strip())
+            sgg_id = sa.get("sgg_action_id")
+            if not suuid or not insp_id or not sgg_id:
+                continue
+            status_val = sa.get("status") if sa.get("status") in ("", "CONFORME", "NAO_CONFORME", "PARCIAL", "NA") else ""
+            act_status = (
+                sa.get("action_status")
+                if sa.get("action_status") in ("PENDENTE", "EM_ANDAMENTO", "FINALIZADA")
+                else "PENDENTE"
+            )
+            conn.execute(
+                """
+                INSERT INTO inspection_sgg_answers (
+                    inspection_id, sgg_action_id, status, observation,
+                    action_description, action_responsible, action_deadline,
+                    action_status, action_completed_at, answered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(inspection_id, sgg_action_id) DO UPDATE SET
+                    status = excluded.status,
+                    observation = excluded.observation,
+                    action_description = excluded.action_description,
+                    action_responsible = excluded.action_responsible,
+                    action_deadline = excluded.action_deadline,
+                    action_status = excluded.action_status,
+                    action_completed_at = excluded.action_completed_at,
+                    answered_at = excluded.answered_at
+                """,
+                (
+                    insp_id,
+                    int(sgg_id),
+                    status_val,
+                    (sa.get("observation") or "").strip(),
+                    (sa.get("action_description") or "").strip(),
+                    (sa.get("action_responsible") or "").strip(),
+                    (sa.get("action_deadline") or "").strip(),
+                    act_status,
+                    (sa.get("action_completed_at") or "").strip(),
+                    (sa.get("answered_at") or _now_iso()).strip(),
+                ),
+            )
+            total_applied += 1
+            confirmed["inspection_sgg_answers"].append(suuid)
 
         # 4. Metadados de fotos (o binario e enviado em /upload-media ou Storage)
         for ph in payload.get("inspection_photos", []):

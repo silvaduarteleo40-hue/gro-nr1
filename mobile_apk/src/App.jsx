@@ -31,10 +31,13 @@ export default function App() {
 
   // Dados locais (IndexedDB)
   const [visits, setVisits] = useState([]);
+  const [visitSearch, setVisitSearch] = useState("");
   const [blocks, setBlocks] = useState([]);
   const [items, setItems] = useState([]);
+  const [sggActions, setSggActions] = useState([]);
   const [inspections, setInspections] = useState([]);
   const [answers, setAnswers] = useState([]);
+  const [sggAnswers, setSggAnswers] = useState([]);
   const [medias, setMedias] = useState([]);
   const [stats, setStats] = useState({
     visitsCount: 0,
@@ -74,12 +77,14 @@ export default function App() {
   const autoSyncLock = useRef(false);
 
   const refreshLocalData = useCallback(async () => {
-    const [v, b, it, ins, ans, med, st, lastAt, lastCh] = await Promise.all([
+    const [v, b, it, sgg, ins, ans, sggAns, med, st, lastAt, lastCh] = await Promise.all([
       getAll("scheduled_visits"),
       getAll("checklist_blocks"),
       getAll("checklist_items"),
+      getAll("client_sgg_actions"),
       getAll("inspections"),
       getAll("inspection_answers"),
+      getAll("inspection_sgg_answers"),
       getAll("media_blobs"),
       getLocalStorageStats(),
       kvGet("last_sync_at", ""),
@@ -88,8 +93,10 @@ export default function App() {
     setVisits(v.sort((a, z) => (a.visit_date || "").localeCompare(z.visit_date || "")));
     setBlocks(b.sort((a, z) => (a.sort_order || 0) - (z.sort_order || 0)));
     setItems(it);
+    setSggActions(sgg);
     setInspections(ins.sort((a, z) => (z.updated_at || "").localeCompare(a.updated_at || "")));
     setAnswers(ans);
+    setSggAnswers(sggAns);
     setMedias(med);
     setStats(st);
     setLastSyncInfo({ at: lastAt, channel: lastCh });
@@ -179,27 +186,69 @@ export default function App() {
     return () => clearInterval(timer);
   }, [autoSync4g, cloudToken, stats.pendingTotal, triggerCloudAutoSync]);
 
-  // Sequencia ordenada de perguntas do checklist
-  const sequenceItems = useMemo(() => {
-    const blockMap = Object.fromEntries(blocks.map((b) => [b.sync_uuid, b]));
-    return [...items]
-      .sort((a, b) => {
-        const ba = blockMap[a.block_sync_uuid]?.sort_order ?? 999;
-        const bb = blockMap[b.block_sync_uuid]?.sort_order ?? 999;
-        if (ba !== bb) return ba - bb;
-        return (a.sort_order || 0) - (b.sort_order || 0);
-      })
-      .map((it) => ({
-        ...it,
-        block_code: blockMap[it.block_sync_uuid]?.code || "",
-        block_title: blockMap[it.block_sync_uuid]?.title || "",
-      }));
-  }, [blocks, items]);
-
   const activeInspection = useMemo(
     () => inspections.find((i) => i.sync_uuid === activeInspUuid) || null,
     [inspections, activeInspUuid]
   );
+
+  // Blocos auxiliares (Outras NRs) disponiveis para selecao na inspecao
+  const auxiliaryBlocks = useMemo(
+    () => blocks.filter((b) => b.is_default === 0 || b.is_default === false),
+    [blocks]
+  );
+
+  // Sequencia unificada: 1o SGG do cliente -> 2o Blocos Padrao NR-1 -> 3o Blocos Auxiliares ativados
+  const sequenceItems = useMemo(() => {
+    const steps = [];
+    const clientNameLow = (activeInspection?.client_name || "").trim().toLowerCase();
+    if (clientNameLow) {
+      for (const act of sggActions) {
+        if ((act.client_name || "").trim().toLowerCase() === clientNameLow) {
+          steps.push({
+            kind: "sgg",
+            sync_uuid: act.sync_uuid,
+            sgg_action_id: act.sgg_action_id,
+            item_code: act.action_code,
+            block_code: "SGG",
+            block_title: "0. Auditoria do Plano de Ação (Importado do SGG)",
+            question: act.description,
+            action_type: act.action_type || "Ação",
+            priority: act.priority || "Média",
+            immediate: act.immediate || "N",
+            schedule_text: act.schedule_text || "",
+            responsible: act.responsible || "",
+          });
+        }
+      }
+    }
+
+    const extraSet = new Set(activeInspection?.extra_block_sync_uuids || []);
+    const blockMap = Object.fromEntries(blocks.map((b) => [b.sync_uuid, b]));
+    const nrSteps = [...items]
+      .filter((it) => {
+        const blk = blockMap[it.block_sync_uuid];
+        if (!blk) return false;
+        const isDef = blk.is_default === undefined || blk.is_default === 1 || blk.is_default === true;
+        return isDef || extraSet.has(blk.sync_uuid);
+      })
+      .sort((a, b) => {
+        const ba = blockMap[a.block_sync_uuid];
+        const bb = blockMap[b.block_sync_uuid];
+        const da = ba?.is_default === 0 || ba?.is_default === false ? 0 : 1;
+        const db = bb?.is_default === 0 || bb?.is_default === false ? 0 : 1;
+        if (da !== db) return db - da;
+        if ((ba?.sort_order ?? 999) !== (bb?.sort_order ?? 999)) return (ba?.sort_order ?? 999) - (bb?.sort_order ?? 999);
+        return (a.sort_order || 0) - (b.sort_order || 0);
+      })
+      .map((it) => ({
+        ...it,
+        kind: "nr1",
+        block_code: blockMap[it.block_sync_uuid]?.code || "",
+        block_title: blockMap[it.block_sync_uuid]?.title || "",
+      }));
+
+    return [...steps, ...nrSteps];
+  }, [blocks, items, sggActions, activeInspection]);
 
   const answersByItem = useMemo(() => {
     if (!activeInspUuid) return {};
@@ -207,8 +256,22 @@ export default function App() {
     for (const a of answers) {
       if (a.inspection_sync_uuid === activeInspUuid) map[a.item_sync_uuid] = a;
     }
+    for (const sa of sggAnswers) {
+      if (sa.inspection_sync_uuid === activeInspUuid) map[`sgg-${sa.sgg_action_id}`] = sa;
+    }
     return map;
-  }, [answers, activeInspUuid]);
+  }, [answers, sggAnswers, activeInspUuid]);
+
+  const filteredVisits = useMemo(() => {
+    const q = visitSearch.trim().toLowerCase();
+    if (!q) return visits;
+    return visits.filter(
+      (v) =>
+        (v.client_name || "").toLowerCase().includes(q) ||
+        (v.contact_name || "").toLowerCase().includes(q) ||
+        (v.visit_date || "").toLowerCase().includes(q)
+    );
+  }, [visits, visitSearch]);
 
   async function openVisitForInspection(visit) {
     const existing = inspections.find((i) => i.visit_sync_uuid === visit.sync_uuid);
@@ -252,23 +315,43 @@ export default function App() {
     setTab("inspect");
   }
 
+  async function toggleExtraBlock(blockSyncUuid) {
+    if (!activeInspection) return;
+    const cur = new Set(activeInspection.extra_block_sync_uuids || []);
+    if (cur.has(blockSyncUuid)) cur.delete(blockSyncUuid);
+    else cur.add(blockSyncUuid);
+    await putRecord("inspections", {
+      ...activeInspection,
+      extra_block_sync_uuids: Array.from(cur),
+      updated_at: nowUtcIso(),
+      sync_status: "PENDING",
+    });
+    await refreshLocalData();
+  }
+
   async function saveCurrentAnswer(patch) {
     if (!activeInspection || !sequenceItems[stepIdx]) return;
     const currentItem = sequenceItems[stepIdx];
     const existing = answersByItem[currentItem.sync_uuid];
     const deviceId = await getOrCreateDeviceId();
     const now = nowUtcIso();
+    const isSgg = currentItem.kind === "sgg";
+
+    const nextActionStatus = patch.action_status ?? existing?.action_status ?? "PENDENTE";
+    const completedAt =
+      nextActionStatus === "FINALIZADA" ? existing?.action_completed_at || nowLocalBr() : "";
 
     const next = {
       sync_uuid: existing?.sync_uuid || newUuid(),
       inspection_sync_uuid: activeInspection.sync_uuid,
-      item_sync_uuid: currentItem.sync_uuid,
+      ...(isSgg ? { sgg_action_id: currentItem.sgg_action_id } : { item_sync_uuid: currentItem.sync_uuid }),
       status: existing?.status || "",
       observation: existing?.observation || "",
-      action_description: existing?.action_description || "",
-      action_responsible: existing?.action_responsible || "",
+      action_description: existing?.action_description || (isSgg ? currentItem.question : ""),
+      action_responsible: existing?.action_responsible || (isSgg ? currentItem.responsible || "" : ""),
       action_deadline: existing?.action_deadline || "",
-      action_status: existing?.action_status || "PENDENTE",
+      action_status: nextActionStatus,
+      action_completed_at: completedAt,
       answered_at: nowLocalBr(),
       updated_at: now,
       sync_status: "PENDING",
@@ -276,7 +359,7 @@ export default function App() {
       ...patch,
     };
 
-    await putRecord("inspection_answers", next);
+    await putRecord(isSgg ? "inspection_sgg_answers" : "inspection_answers", next);
     await putRecord("inspections", {
       ...activeInspection,
       updated_at: now,
@@ -577,7 +660,7 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div>
-          <h1>FGS GRO NR-1 • Campo</h1>
+          <h1>{(companyCfg.company_name || "GRO NR-1").slice(0, 26)} • Campo</h1>
           <small>
             Pendentes: {stats.pendingTotal} | Mídia local: {formatBytes(stats.totalMediaBytes)}
           </small>
@@ -598,29 +681,42 @@ export default function App() {
             <div className="card">
               <h2>Visitas Programadas em Campo</h2>
               <p className="muted">
-                Este coletor guarda somente as visitas abertas e o checklist ativo para manter o celular leve.
+                Busque pelo cliente cadastrado e abra a vistoria (Plano SGG primeiro → NR-1 → Outras NRs).
               </p>
-              {visits.length === 0 ? (
+              <div className="field" style={{ marginTop: 8 }}>
+                <input
+                  value={visitSearch}
+                  placeholder="🔍 Buscar empresa cliente, contato ou data..."
+                  onChange={(e) => setVisitSearch(e.target.value)}
+                />
+              </div>
+              {filteredVisits.length === 0 ? (
                 <p className="muted">
-                  Nenhuma visita carregada. Vá na aba <strong>Sincronizar</strong> para puxar do PC (Wi-Fi) ou do Supabase (4G).
+                  Nenhuma visita encontrada. Vá na aba <strong>Sincronizar</strong> para puxar do PC (Wi-Fi) ou do Supabase (4G).
                 </p>
               ) : (
-                visits.map((v) => (
-                  <div key={v.sync_uuid} className="card" style={{ marginTop: 10 }}>
-                    <h3>{v.client_name}</h3>
-                    <p className="muted">
-                      Data: <strong>{v.visit_date}</strong> 🔒 | Tipo: {v.visit_type} | Status: {v.status}
-                    </p>
-                    <p className="muted">Contato: {v.contact_name} ({v.contact_info})</p>
-                    <button
-                      type="button"
-                      className="btn-accent"
-                      onClick={() => openVisitForInspection(v)}
-                    >
-                      Abrir / Continuar Vistoria NR-1
-                    </button>
-                  </div>
-                ))
+                filteredVisits.map((v) => {
+                  const sggCnt = sggActions.filter(
+                    (a) => (a.client_name || "").trim().toLowerCase() === (v.client_name || "").trim().toLowerCase()
+                  ).length;
+                  return (
+                    <div key={v.sync_uuid} className="card" style={{ marginTop: 10 }}>
+                      <h3>{v.client_name}</h3>
+                      <p className="muted">
+                        Data: <strong>{v.visit_date}</strong> 🔒 | Tipo: {v.visit_type} | Status: {v.status}
+                        {sggCnt > 0 ? ` | SGG: ${sggCnt} ações` : ""}
+                      </p>
+                      <p className="muted">Contato: {v.contact_name} ({v.contact_info})</p>
+                      <button
+                        type="button"
+                        className="btn-accent"
+                        onClick={() => openVisitForInspection(v)}
+                      >
+                        Abrir / Continuar Vistoria NR-1
+                      </button>
+                    </div>
+                  );
+                })
               )}
             </div>
           </>
@@ -671,6 +767,31 @@ export default function App() {
                   <small className="muted">
                     Progresso: {answeredCount}/{sequenceItems.length} itens respondidos
                   </small>
+
+                  {auxiliaryBlocks.length > 0 && (
+                    <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid #E2E8F0" }}>
+                      <small className="muted" style={{ fontWeight: 700, display: "block", marginBottom: 4 }}>
+                        + Blocos Auxiliares (Outras NRs nesta visita):
+                      </small>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                        {auxiliaryBlocks.map((b) => {
+                          const active = (activeInspection.extra_block_sync_uuids || []).includes(b.sync_uuid);
+                          return (
+                            <button
+                              key={b.sync_uuid}
+                              type="button"
+                              className={active ? "btn-primary" : "btn-ghost"}
+                              style={{ padding: "6px 10px", fontSize: 12 }}
+                              onClick={() => toggleExtraBlock(b.sync_uuid)}
+                            >
+                              {active ? "✓ " : "+ "}
+                              {b.code}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {currentItem && (
@@ -681,6 +802,41 @@ export default function App() {
                     <h3 style={{ marginTop: 6 }}>
                       {currentItem.item_code} — {currentItem.question}
                     </h3>
+
+                    {currentItem.kind === "sgg" && (
+                      <div
+                        style={{
+                          background: "#FFFBEB",
+                          border: "1px solid #F6AD55",
+                          borderRadius: 8,
+                          padding: "8px 10px",
+                          margin: "8px 0 10px",
+                          fontSize: 12,
+                          color: "#1B365D",
+                        }}
+                      >
+                        <strong>PLANO SGG:</strong> {currentItem.action_type} | Prioridade: {currentItem.priority} | Imediata:{" "}
+                        {currentItem.immediate === "S" ? "SIM" : "Não"} | Cronograma: {currentItem.schedule_text || "-"} | Resp.:{" "}
+                        {currentItem.responsible || "-"}
+                      </div>
+                    )}
+
+                    {currentItem.kind === "nr1" &&
+                      /psicossoc|ass[eé]dio|sobrecarga/i.test(currentItem.question || "") && (
+                        <div
+                          style={{
+                            background: "#EBF8FF",
+                            border: "1px solid #90CDF4",
+                            borderRadius: 8,
+                            padding: "8px 10px",
+                            margin: "8px 0 10px",
+                            fontSize: 12,
+                            color: "#1B365D",
+                          }}
+                        >
+                          <strong>Checklist Humanizado (NR-1 / LGPD):</strong> avalie condições do processo, ritmo, metas e suporte da liderança — nunca registre nomes ou diagnósticos individuais de saúde mental.
+                        </div>
+                      )}
 
                     <div className="status-grid">
                       {STATUS_LIST.map((st) => (
@@ -731,6 +887,17 @@ export default function App() {
                             />
                           </div>
                         </div>
+                        <div className="field">
+                          <label>Status da Ação</label>
+                          <select
+                            value={currentAnswer?.action_status || "PENDENTE"}
+                            onChange={(e) => saveCurrentAnswer({ action_status: e.target.value })}
+                          >
+                            <option value="PENDENTE">PENDENTE</option>
+                            <option value="EM_ANDAMENTO">EM_ANDAMENTO</option>
+                            <option value="FINALIZADA">FINALIZADA</option>
+                          </select>
+                        </div>
                       </>
                     )}
 
@@ -764,7 +931,28 @@ export default function App() {
                 )}
 
                 <div className="card">
-                  <h3>Assinatura Dupla & Finalização</h3>
+                  <h3>Retorno NR-1, Assinatura Dupla & Finalização</h3>
+                  <div className="field">
+                    <label>
+                      Data de Retorno combinada (limite técnico: {companyCfg.max_return_days || 30} dias)
+                    </label>
+                    <input
+                      type="date"
+                      value={activeInspection.return_visit_date || ""}
+                      onChange={async (e) => {
+                        await putRecord("inspections", {
+                          ...activeInspection,
+                          return_visit_date: e.target.value,
+                          updated_at: nowUtcIso(),
+                          sync_status: "PENDING",
+                        });
+                        refreshLocalData();
+                      }}
+                    />
+                    <small className="muted">
+                      Obs. NR-1: Risco Ocupacional Evidente ou Grave e Iminente exige ação/paralisação imediata.
+                    </small>
+                  </div>
                   <div className="field">
                     <label>Nome do Vistoriador</label>
                     <input

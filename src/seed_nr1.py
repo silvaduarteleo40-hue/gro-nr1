@@ -47,3 +47,50 @@ DEFAULT_NR1_BLOCKS = [
         ],
     },
 ]
+
+AUXILIARY_NR_TEMPLATES = [
+    {
+        "code": "NR10",
+        "title": "NR-10 — Segurança em Instalações e Serviços em Eletricidade",
+        "description": "Verificação de quadros elétricos, sinalização, aterramento, bloqueio/etiquetagem e prontuário elétrico.",
+        "items": [
+            ("NR10.1", "Os quadros elétricos possuem identificação de circuitos, sinalização de perigo de choque e acesso desobstruído?"),
+            ("NR10.2", "As partes energizadas expostas estão protegidas contra contato acidental e os painéis permanecem fechados/trancados?"),
+            ("NR10.3", "Os dispositivos de proteção (disjuntores, DR, aterramento) estão íntegros e compatíveis com as cargas instaladas?"),
+            ("NR10.4", "Trabalhadores autorizados a intervir em eletricidade possuem treinamento NR-10 válido e EPIs dielétricos adequados?"),
+        ],
+    },
+    {
+        "code": "NR12",
+        "title": "NR-12 — Segurança no Trabalho em Máquinas e Equipamentos",
+        "description": "Proteções fixas/móveis, dispositivos de parada de emergência, intertravamento e capacitação de operadores.",
+        "items": [
+            ("NR12.1", "As zonas de perigo das máquinas (polias, correias, engrenagens, lâminas, prensas) possuem proteções fixas ou móveis intertravadas?"),
+            ("NR12.2", "Os dispositivos de parada de emergência (botão cogumelo) estão instalados em locais acessíveis, sinalizados e funcionando?"),
+            ("NR12.3", "As máquinas possuem procedimentos operacionais de segurança, sinalização de risco e manutenção preventiva registrada?"),
+            ("NR12.4", "Os operadores de máquinas possuem capacitação documentada conforme NR-12?"),
+        ],
+    },
+    {
+        "code": "NR23",
+        "title": "NR-23 — Proteção Contra Incêndios e Emergências",
+        "description": "Extintores, hidrantes, saídas de emergência, iluminação, sinalização fotoluminescente e AVCB/CLCB.",
+        "items": [
+            ("NR23.1", "Os extintores de incêndio estão dentro da validade, pressurizados, desobstruídos e com sinalização de solo/parede?"),
+            ("NR23.2", "As rotas de fuga e saídas de emergência estão livres, sinalizadas com placas fotoluminescentes e com portas abrindo no sentido da saída?"),
+            ("NR23.3", "Os sistemas de iluminação de emergência, alarme e hidrantes (quando aplicáveis) estão operantes e testados?"),
+            ("NR23.4", "O AVCB / CLCB está vigente e há brigada de incêndio treinada compatível com o grau de risco da edificação?"),
+        ],
+    },
+    {
+        "code": "NR35",
+        "title": "NR-35 — Trabalho em Altura",
+        "description": "Análise de Risco (AR), Permissão de Trabalho (PT), pontos de ancoragem, SPIQ e capacitação válida.",
+        "items": [
+            ("NR35.1", "Atividades acima de 2,0 m possuem Análise de Risco (AR) e Permissão de Trabalho (PT) emitidas antes do início?"),
+            ("NR35.2", "Os sistemas de proteção contra quedas (cinto paraquedista, talabarte/trava-quedas, linha de vida) estão inspecionados e com CA válido?"),
+            ("NR35.3", "Os pontos de ancoragem e guarda-corpos oferecem resistência adequada e proteção coletiva prioritária?"),
+            ("NR35.4", "Os trabalhadores executantes possuem treinamento NR-35 válido e ASO com aptidão explícita para trabalho em altura?"),
+        ],
+    },
+]

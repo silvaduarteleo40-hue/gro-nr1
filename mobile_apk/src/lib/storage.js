@@ -14,15 +14,17 @@
 import { newUuid } from "./media";
 
 const DB_NAME = "fgs_gro_nr1_mobile_db";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORES = [
   "kv",
   "checklist_blocks",
   "checklist_items",
+  "client_sgg_actions",
   "scheduled_visits",
   "inspections",
   "inspection_answers",
+  "inspection_sgg_answers",
   "media_blobs",
 ];
 
@@ -117,15 +119,17 @@ export async function replaceStore(storeName, records) {
  * Calcula quantos bytes de fotos/assinaturas ainda estao ocupando espaco no celular.
  */
 export async function getLocalStorageStats() {
-  const [visits, inspections, answers, medias] = await Promise.all([
+  const [visits, inspections, answers, sggAnswers, medias] = await Promise.all([
     getAll("scheduled_visits"),
     getAll("inspections"),
     getAll("inspection_answers"),
+    getAll("inspection_sgg_answers"),
     getAll("media_blobs"),
   ]);
 
   const pendingInspections = inspections.filter((i) => i.sync_status !== "SYNCED").length;
   const pendingAnswers = answers.filter((a) => a.sync_status !== "SYNCED").length;
+  const pendingSggAnswers = sggAnswers.filter((a) => a.sync_status !== "SYNCED").length;
   const pendingMedias = medias.filter((m) => !m.media_verified).length;
   const verifiedMedias = medias.filter((m) => m.media_verified).length;
   const totalMediaBytes = medias.reduce((acc, m) => acc + (m.file_size || m.blob?.size || 0), 0);
@@ -133,7 +137,7 @@ export async function getLocalStorageStats() {
   return {
     visitsCount: visits.length,
     inspectionsCount: inspections.length,
-    pendingTotal: pendingInspections + pendingAnswers + pendingMedias,
+    pendingTotal: pendingInspections + pendingAnswers + pendingSggAnswers + pendingMedias,
     pendingMedias,
     verifiedMedias,
     totalMediaBytes,
@@ -230,6 +234,7 @@ export async function wipeAllOperationalMobileData() {
     replaceStore("scheduled_visits", []),
     replaceStore("inspections", []),
     replaceStore("inspection_answers", []),
+    replaceStore("inspection_sgg_answers", []),
     replaceStore("media_blobs", []),
   ]);
 }

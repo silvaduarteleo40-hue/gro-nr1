@@ -1,5 +1,5 @@
 import customtkinter as ctk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 from typing import Dict, Any, Optional
 
 from src.config import (
@@ -9,11 +9,13 @@ from src.config import (
     COLOR_BG_MAIN,
     COLOR_DANGER,
     COLOR_DANGER_HOVER,
+    COLOR_INFO,
     COLOR_PRIMARY,
     COLOR_TEXT,
     COLOR_TEXT_MUTED,
 )
 from src.database import Database
+from src.sgg_importer import find_matching_sgg_files, parse_sgg_xlsx
 from src.ui.theme import FONT_BODY, FONT_BUTTON, FONT_SECTION, FONT_SMALL, FONT_TITLE
 
 
@@ -173,9 +175,11 @@ class ClientsView(ctk.CTkScrollableFrame):
             is_active = bool(c["active"])
             cnpj_txt = f" | CNPJ: {c['cnpj']}" if c["cnpj"] else ""
             addr_txt = f"\nEndereço: {c['address']}" if c["address"] else ""
+            sgg_count = len(self.db.list_sgg_actions_for_client(c["name"], client_id=c["id"], only_active=True))
+            sgg_badge = f"  |  Plano SGG: {sgg_count} ações" if sgg_count else "  |  Sem plano SGG"
             info = (
                 f"{c['name']}{cnpj_txt}\n"
-                f"Contato: {c['contact_name']} ({c['contact_info']}){addr_txt}"
+                f"Contato: {c['contact_name']} ({c['contact_info']}){sgg_badge}{addr_txt}"
             )
             ctk.CTkLabel(
                 row,
@@ -213,6 +217,57 @@ class ClientsView(ctk.CTkScrollableFrame):
                     height=30,
                     command=lambda cl=c: self._start_edit(cl),
                 ).pack(side="right", padx=4, pady=8)
+
+                ctk.CTkButton(
+                    row,
+                    text="📥 Plano SGG",
+                    font=FONT_SMALL,
+                    fg_color=COLOR_INFO,
+                    width=110,
+                    height=30,
+                    command=lambda cl=c: self._import_sgg_for_client(cl),
+                ).pack(side="right", padx=4, pady=8)
+
+    def _import_sgg_for_client(self, client: Dict[str, Any]) -> None:
+        auto_matches = find_matching_sgg_files(client["name"])
+        chosen_path = ""
+        if auto_matches:
+            fname, cnt = auto_matches[0]
+            if messagebox.askyesno(
+                "Plano SGG encontrado automaticamente",
+                f"Encontrei uma planilha compatível com '{client['name']}':\n\n"
+                f"{fname} ({cnt} ações)\n\nDeseja importar este arquivo agora? (Clique em 'Não' para escolher outro arquivo.)",
+            ):
+                chosen_path = fname
+
+        if not chosen_path:
+            chosen_path = filedialog.askopenfilename(
+                title=f"Selecionar Plano de Ação SGG (.xlsx) — {client['name']}",
+                filetypes=[("Planilha Excel (.xlsx)", "*.xlsx"), ("Todos os arquivos", "*.*")],
+            )
+        if not chosen_path:
+            return
+
+        try:
+            actions = parse_sgg_xlsx(chosen_path)
+            if not actions:
+                messagebox.showwarning("Planilha vazia", "Nenhuma ação encontrada na planilha selecionada.")
+                return
+            total = self.db.import_sgg_actions_for_client(
+                client_name=client["name"],
+                actions=actions,
+                actor=self.current_user,
+                client_id=client["id"],
+                replace_existing=True,
+            )
+            messagebox.showinfo(
+                "Plano SGG Importado",
+                f"{total} ações do SGG vinculadas a '{client['name']}'!\n\n"
+                "Elas aparecerão automaticamente no início das inspeções NR-1 desta empresa para serem auditadas primeiro.",
+            )
+            self._refresh_list()
+        except Exception as exc:
+            messagebox.showerror("Erro ao importar SGG", str(exc))
 
     def _toggle_active(self, client_id: int, active: bool) -> None:
         self.db.set_client_active(client_id, active, actor=self.current_user)

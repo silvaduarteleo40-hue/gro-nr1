@@ -20,6 +20,7 @@ from src.config import (
 )
 from src.database import Database
 from src.photo_service import has_opencv_camera, process_and_save_photo
+from src.sgg_importer import find_matching_sgg_files, parse_sgg_xlsx
 from src.ui.camera_dialog import CameraCaptureDialog
 from src.ui.inspection_summary_view import InspectionSummaryView
 from src.ui.theme import FONT_BODY, FONT_BUTTON, FONT_SECTION, FONT_SMALL, FONT_TITLE
@@ -60,9 +61,12 @@ class InspectionView(ctk.CTkScrollableFrame):
         self.active_inspection_id: Optional[int] = initial_inspection_id
         self.sequence_items: List[Dict[str, Any]] = []
         self.answers_map: Dict[int, Dict[str, Any]] = {}
+        self.sgg_answers_map: Dict[int, Dict[str, Any]] = {}
         self.current_step_idx: int = 0
         self.selected_status: str = ""
         self._photo_thumb_refs: List[ctk.CTkImage] = []
+        self.search_client_filter: str = "Todos os Clientes"
+        self.search_query: str = ""
 
         if self.active_inspection_id:
             self._open_inspection(self.active_inspection_id)
@@ -87,10 +91,66 @@ class InspectionView(ctk.CTkScrollableFrame):
 
         ctk.CTkLabel(
             self,
-            text="Inicie inspeções a partir do Calendário de Visitas ou reabra uma inspeção salva para continuar ou dar baixa em Ações Finalizadas.",
+            text="Inicie inspeções pelo Calendário de Visitas, filtre por empresa cliente ou importe o Plano de Ação do SGG (.xlsx) para auditá-lo primeiro.",
             font=FONT_SMALL,
             text_color=COLOR_TEXT_MUTED,
-        ).pack(anchor="w", padx=24, pady=(0, 16))
+        ).pack(anchor="w", padx=24, pady=(0, 12))
+
+        # Barra de Busca por Cliente Cadastrado + Importação rápida do Plano SGG
+        search_card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
+        search_card.pack(fill="x", padx=24, pady=(0, 14))
+
+        s_row = ctk.CTkFrame(search_card, fg_color="transparent")
+        s_row.pack(fill="x", padx=16, pady=12)
+
+        clients = self.db.list_clients(only_active=False)
+        client_names = ["Todos os Clientes"] + [c["name"] for c in clients]
+        if self.search_client_filter not in client_names:
+            self.search_client_filter = "Todos os Clientes"
+
+        ctk.CTkLabel(s_row, text="Cliente:", font=FONT_SMALL, text_color=COLOR_TEXT).pack(side="left", padx=(0, 6))
+        cb_cl = ctk.CTkOptionMenu(
+            s_row,
+            values=client_names,
+            font=FONT_BODY,
+            fg_color=COLOR_PRIMARY,
+            width=260,
+            height=34,
+            command=self._on_client_filter_change,
+        )
+        cb_cl.set(self.search_client_filter)
+        cb_cl.pack(side="left", padx=(0, 10))
+
+        self.e_search = ctk.CTkEntry(
+            s_row,
+            placeholder_text="Buscar por nome da empresa ou setor...",
+            font=FONT_BODY,
+            height=34,
+        )
+        if self.search_query:
+            self.e_search.insert(0, self.search_query)
+        self.e_search.bind("<Return>", lambda _e: self._apply_search())
+        self.e_search.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        ctk.CTkButton(
+            s_row,
+            text="🔍 Buscar",
+            font=FONT_SMALL,
+            fg_color=COLOR_PRIMARY,
+            width=95,
+            height=34,
+            command=self._apply_search,
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            s_row,
+            text="📥 Importar Plano SGG (.xlsx)",
+            font=FONT_SMALL,
+            fg_color=COLOR_INFO,
+            width=195,
+            height=34,
+            command=self._import_sgg_from_list,
+        ).pack(side="right")
 
         card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
         card.pack(fill="x", padx=24, pady=(0, 24))
@@ -101,12 +161,21 @@ class InspectionView(ctk.CTkScrollableFrame):
 
         insp_filter = None if self.is_admin else self.current_user["id"]
         inspections = self.db.list_inspections(inspector_id=insp_filter)
-        total_seq = len(self.db.get_active_checklist_sequence())
+        if self.search_client_filter != "Todos os Clientes":
+            inspections = [i for i in inspections if (i.get("client_name") or "").lower() == self.search_client_filter.lower()]
+        if self.search_query.strip():
+            q = self.search_query.strip().lower()
+            inspections = [
+                i
+                for i in inspections
+                if q in (i.get("client_name") or "").lower() or q in (i.get("unit_sector") or "").lower()
+            ]
+        total_nr1 = len(self.db.get_active_checklist_sequence())
 
         if not inspections:
             ctk.CTkLabel(
                 card,
-                text="Nenhuma inspeção iniciada ainda. Acesse 'Calendário de Visitas' e clique em 'Iniciar Inspeção NR-1' em uma visita agendada.",
+                text="Nenhuma inspeção encontrada para o filtro selecionado. Acesse 'Calendário de Visitas' e clique em 'Iniciar Inspeção NR-1' em uma visita agendada.",
                 font=FONT_BODY,
                 text_color=COLOR_TEXT_MUTED,
                 wraplength=760,
@@ -117,8 +186,12 @@ class InspectionView(ctk.CTkScrollableFrame):
             row = ctk.CTkFrame(card, fg_color="#F8FAFC", corner_radius=8)
             row.pack(fill="x", padx=20, pady=5)
 
+            sgg_count = len(self.db.list_sgg_actions_for_client(ins["client_name"], only_active=True))
+            sgg_ans_cnt = len(self.db.get_inspection_sgg_answers_map(ins["id"]))
+            insp_nr_total = len(self.db.get_checklist_sequence_for_inspection(ins["id"]))
             lock_badge = " 🔒 Data travada" if ins["date_locked"] else ""
-            progress = f"{ins['answered_count']}/{total_seq} itens respondidos"
+            sgg_txt = f"  |  SGG: {sgg_ans_cnt}/{sgg_count}" if sgg_count else ""
+            progress = f"Checklist: {ins['answered_count']}/{insp_nr_total}{sgg_txt}"
             info = (
                 f"#{ins['id']}  —  {ins['client_name']}  ({ _iso_to_br(ins['visit_date']) }{lock_badge})\n"
                 f"Setor: {ins['unit_sector'] or 'Não informado'}  |  Vistoriador: {ins['inspector_name']}  |  {progress}  |  Status: {ins['status']}"
@@ -150,16 +223,111 @@ class InspectionView(ctk.CTkScrollableFrame):
 
         ctk.CTkLabel(card, text="", height=10).pack()
 
-    # ==================== TELA 2: CHECKLIST SEQUENCIAL ====================
+    def _on_client_filter_change(self, choice: str) -> None:
+        self.search_client_filter = choice
+        self._build_list_screen()
+
+    def _apply_search(self) -> None:
+        self.search_query = self.e_search.get().strip()
+        self._build_list_screen()
+
+    def _import_sgg_from_list(self) -> None:
+        target_client = "" if self.search_client_filter == "Todos os Clientes" else self.search_client_filter
+        if not target_client:
+            clients = self.db.list_clients(only_active=True)
+            if len(clients) == 1:
+                target_client = clients[0]["name"]
+            else:
+                messagebox.showinfo(
+                    "Selecione o Cliente",
+                    "Selecione primeiro a Empresa Cliente no filtro 'Cliente:' ao lado para vincular o Plano de Ação SGG (.xlsx) a ela.",
+                )
+                return
+        self._run_sgg_import_flow(target_client)
+        self._build_list_screen()
+
+    def _run_sgg_import_flow(self, client_name: str) -> bool:
+        auto_matches = find_matching_sgg_files(client_name)
+        chosen_path = ""
+        if auto_matches:
+            fname, cnt = auto_matches[0]
+            if messagebox.askyesno(
+                "Plano SGG encontrado automaticamente",
+                f"Encontrei uma planilha do SGG compatível com '{client_name}':\n\n"
+                f"{fname} ({cnt} ações)\n\nDeseja importar agora? (Clique em 'Não' para selecionar outro arquivo .xlsx.)",
+            ):
+                chosen_path = fname
+        if not chosen_path:
+            chosen_path = filedialog.askopenfilename(
+                title=f"Selecionar Plano de Ação SGG (.xlsx) — {client_name}",
+                filetypes=[("Planilha Excel (.xlsx)", "*.xlsx"), ("Todos os arquivos", "*.*")],
+            )
+        if not chosen_path:
+            return False
+        try:
+            actions = parse_sgg_xlsx(chosen_path)
+            if not actions:
+                messagebox.showwarning("Planilha vazia", "Nenhuma ação encontrada na planilha selecionada.")
+                return False
+            total = self.db.import_sgg_actions_for_client(
+                client_name=client_name,
+                actions=actions,
+                actor=self.current_user,
+                replace_existing=True,
+            )
+            messagebox.showinfo(
+                "Plano SGG Carregado",
+                f"{total} ações do SGG vinculadas a '{client_name}'!\n\n"
+                "Elas já foram posicionadas no início do checklist desta empresa para serem auditadas primeiro.",
+            )
+            return True
+        except Exception as exc:
+            messagebox.showerror("Erro ao importar SGG", str(exc))
+            return False
+
+    # ==================== TELA 2: CHECKLIST SEQUENCIAL (SGG -> NR-1 PADRÃO -> OUTRAS NRs) ====================
+    def _build_unified_sequence(self, client_name: str, inspection_id: int) -> List[Dict[str, Any]]:
+        steps: List[Dict[str, Any]] = []
+        # 1º: Ações do Plano de Ação SGG (primordiais — auditadas primeiro!)
+        for act in self.db.list_sgg_actions_for_client(client_name, only_active=True):
+            steps.append(
+                {
+                    "kind": "sgg",
+                    "id": act["id"],
+                    "item_code": act["action_code"],
+                    "block_title": "0. Auditoria do Plano de Ação (Importado do SGG)",
+                    "question": act["description"],
+                    "action_type": act.get("action_type", "Ação"),
+                    "priority": act.get("priority", "Média"),
+                    "immediate": act.get("immediate", "N"),
+                    "schedule_text": act.get("schedule_text", ""),
+                    "responsible": act.get("responsible", ""),
+                }
+            )
+        # 2º: Blocos Padrão (NR-1) + Blocos Auxiliares (Outras NRs) ativados para esta inspeção
+        for it in self.db.get_checklist_sequence_for_inspection(inspection_id):
+            steps.append({**it, "kind": "nr1"})
+        return steps
+
+    def _get_step_answer(self, step: Dict[str, Any]) -> Dict[str, Any]:
+        if step["kind"] == "sgg":
+            return self.sgg_answers_map.get(step["id"], {})
+        return self.answers_map.get(step["id"], {})
+
     def _open_inspection(self, inspection_id: int) -> None:
         self.active_inspection_id = inspection_id
-        self.sequence_items = self.db.get_active_checklist_sequence()
+        insp = self.db.get_inspection(inspection_id)
+        if not insp:
+            self._build_list_screen()
+            return
+        self.sequence_items = self._build_unified_sequence(insp["client_name"], inspection_id)
         self.answers_map = self.db.get_inspection_answers_map(inspection_id)
+        self.sgg_answers_map = self.db.get_inspection_sgg_answers_map(inspection_id)
 
-        # Posiciona automaticamente no primeiro item ainda não respondido (modo sequencial)
+        # Posiciona automaticamente no primeiro item ainda não respondido (SGG primeiro, depois NR-1)
         self.current_step_idx = 0
         for idx, item in enumerate(self.sequence_items):
-            ans = self.answers_map.get(item["id"])
+            ans = self._get_step_answer(item)
             if not ans or not ans.get("status"):
                 self.current_step_idx = idx
                 break
@@ -204,6 +372,26 @@ class InspectionView(ctk.CTkScrollableFrame):
             height=34,
             command=lambda iid=insp["id"]: self._open_summary(iid),
         ).pack(side="right")
+
+        ctk.CTkButton(
+            top,
+            text="📥 Importar Plano SGG",
+            font=FONT_SMALL,
+            fg_color=COLOR_PRIMARY,
+            width=155,
+            height=34,
+            command=lambda cname=insp["client_name"]: self._import_sgg_inside_inspection(cname),
+        ).pack(side="right", padx=(0, 8))
+
+        ctk.CTkButton(
+            top,
+            text="+ Outras NRs",
+            font=FONT_SMALL,
+            fg_color=COLOR_WARNING,
+            width=125,
+            height=34,
+            command=self._open_extra_blocks_dialog,
+        ).pack(side="right", padx=(0, 8))
 
         # Cartão Dados da Unidade Avaliada (com trava de data)
         hdr_card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
@@ -267,9 +455,10 @@ class InspectionView(ctk.CTkScrollableFrame):
             return
 
         total = len(self.sequence_items)
-        answered = sum(1 for it in self.sequence_items if self.answers_map.get(it["id"], {}).get("status"))
+        answered = sum(1 for it in self.sequence_items if self._get_step_answer(it).get("status"))
         item = self.sequence_items[self.current_step_idx]
-        ans = self.answers_map.get(item["id"], {})
+        ans = self._get_step_answer(item)
+        is_sgg = item["kind"] == "sgg"
 
         # Barra de progresso sequencial
         prog_card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
@@ -300,9 +489,9 @@ class InspectionView(ctk.CTkScrollableFrame):
 
         ctk.CTkLabel(
             q_card,
-            text=f"Item {item['item_code']}",
+            text=f"Item {item['item_code']}  •  PLANO DE AÇÃO SGG" if is_sgg else f"Item {item['item_code']}",
             font=FONT_SMALL,
-            text_color=COLOR_INFO,
+            text_color=COLOR_WARNING if is_sgg else COLOR_INFO,
         ).pack(anchor="w", padx=20, pady=(16, 2))
 
         ctk.CTkLabel(
@@ -313,6 +502,24 @@ class InspectionView(ctk.CTkScrollableFrame):
             wraplength=820,
             justify="left",
         ).pack(anchor="w", padx=20, pady=(0, 12))
+
+        if is_sgg:
+            sgg_meta = ctk.CTkFrame(q_card, fg_color="#FFFBEB", corner_radius=8)
+            sgg_meta.pack(fill="x", padx=20, pady=(0, 12))
+            imm_lbl = "SIM (Ação Imediata!)" if item.get("immediate") == "S" else "Não"
+            meta_line = (
+                f"Tipo: {item.get('action_type', 'Ação')}   |   Prioridade: {item.get('priority', 'Média')}   |   "
+                f"Imediata: {imm_lbl}   |   Cronograma SGG: {item.get('schedule_text') or '-'}   |   "
+                f"Responsável: {item.get('responsible') or '-'}"
+            )
+            ctk.CTkLabel(
+                sgg_meta,
+                text=meta_line,
+                font=FONT_SMALL,
+                text_color=COLOR_PRIMARY,
+                wraplength=780,
+                justify="left",
+            ).pack(anchor="w", padx=14, pady=10)
 
         # Blindagem LGPD + Checklist Humanizado para itens psicossociais (NR-1 Portaria 1.419/2024)
         q_lower = (item["question"] or "").lower()
@@ -371,14 +578,16 @@ class InspectionView(ctk.CTkScrollableFrame):
         ).pack(anchor="w", padx=14, pady=(10, 6))
 
         self.e_action_desc = ctk.CTkEntry(act_box, placeholder_text="Ação corretiva / preventiva recomendada...", font=FONT_BODY, height=36)
-        self.e_action_desc.insert(0, ans.get("action_description", "") or "")
+        default_act_desc = ans.get("action_description") or (item["question"] if is_sgg else "")
+        self.e_action_desc.insert(0, default_act_desc)
         self.e_action_desc.pack(fill="x", padx=14, pady=4)
 
         act_row2 = ctk.CTkFrame(act_box, fg_color="transparent")
         act_row2.pack(fill="x", padx=14, pady=(4, 12))
 
         self.e_action_resp = ctk.CTkEntry(act_row2, placeholder_text="Responsável pela ação", font=FONT_BODY, height=36)
-        self.e_action_resp.insert(0, ans.get("action_responsible", "") or "")
+        default_act_resp = ans.get("action_responsible") or (item.get("responsible", "") if is_sgg else "")
+        self.e_action_resp.insert(0, default_act_resp)
         self.e_action_resp.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self.e_action_deadline = ctk.CTkEntry(act_row2, placeholder_text="Prazo (DD/MM/AAAA)", font=FONT_BODY, width=165, height=36)
@@ -412,7 +621,11 @@ class InspectionView(ctk.CTkScrollableFrame):
         ph_top = ctk.CTkFrame(photos_box, fg_color="transparent")
         ph_top.pack(fill="x", padx=14, pady=(10, 8))
 
-        item_photos = self.db.list_inspection_photos(self.active_inspection_id, item["id"])
+        item_photos = (
+            self.db.list_inspection_sgg_photos(self.active_inspection_id, item["id"])
+            if is_sgg
+            else self.db.list_inspection_photos(self.active_inspection_id, item["id"])
+        )
         ctk.CTkLabel(
             ph_top,
             text=f"📷 Evidências Fotográficas deste Item ({len(item_photos)})",
@@ -564,6 +777,93 @@ class InspectionView(ctk.CTkScrollableFrame):
         if not silent:
             messagebox.showinfo("Salvo", "Dados da unidade salvos com sucesso.")
 
+    def _import_sgg_inside_inspection(self, client_name: str) -> None:
+        if self._run_sgg_import_flow(client_name):
+            self._open_inspection(self.active_inspection_id)
+
+    def _open_extra_blocks_dialog(self) -> None:
+        aux_blocks = self.db.list_blocks(only_active=True, only_auxiliary=True)
+        if not aux_blocks:
+            messagebox.showinfo(
+                "Nenhum Bloco Auxiliar",
+                "Ainda não há blocos auxiliares (outras NRs) cadastrados.\n\n"
+                "Peça ao ADM para acessar 'Editor do Checklist NR-1' e clicar em 'Carregar Modelos (NR-10 / NR-12 / NR-23 / NR-35)' ou criar novos blocos.",
+            )
+            return
+
+        current_ids = set(self.db.get_inspection_extra_block_ids(self.active_inspection_id))
+        dlg = ctk.CTkToplevel(self.winfo_toplevel())
+        dlg.title("Incluir Blocos Auxiliares (Outras NRs)")
+        dlg.geometry("560x440")
+        dlg.configure(fg_color=COLOR_BG_MAIN)
+        dlg.transient(self.winfo_toplevel())
+        dlg.grab_set()
+
+        header = ctk.CTkFrame(dlg, fg_color=COLOR_PRIMARY, corner_radius=0, height=54)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        ctk.CTkLabel(header, text="Selecionar Blocos Auxiliares para esta Inspeção", font=FONT_SECTION, text_color="#FFFFFF").pack(
+            side="left", padx=18, pady=14
+        )
+
+        scroll = ctk.CTkScrollableFrame(dlg, fg_color=COLOR_BG_CARD)
+        scroll.pack(fill="both", expand=True, padx=16, pady=12)
+
+        vars_map: Dict[int, ctk.BooleanVar] = {}
+        for b in aux_blocks:
+            cnt = len(self.db.list_items_by_block(b["id"], only_active=True))
+            var = ctk.BooleanVar(value=(b["id"] in current_ids))
+            vars_map[b["id"]] = var
+            ctk.CTkCheckBox(
+                scroll,
+                text=f"[{b['code']}] {b['title']} ({cnt} itens)",
+                variable=var,
+                font=FONT_BODY,
+                text_color=COLOR_TEXT,
+                fg_color=COLOR_ACCENT,
+            ).pack(anchor="w", padx=12, pady=8)
+
+        def _apply() -> None:
+            chosen = [bid for bid, v in vars_map.items() if v.get()]
+            self.db.set_inspection_extra_blocks(self.active_inspection_id, chosen, actor=self.current_user)
+            dlg.destroy()
+            self._open_inspection(self.active_inspection_id)
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.pack(fill="x", padx=16, pady=(0, 14))
+        ctk.CTkButton(btn_row, text="Cancelar", font=FONT_BUTTON, fg_color="#718096", width=120, height=38, command=dlg.destroy).pack(side="left")
+        ctk.CTkButton(btn_row, text="Aplicar nesta Inspeção", font=FONT_BUTTON, fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER, width=210, height=38, command=_apply).pack(side="right")
+
+    def _persist_step_answer(self, item: Dict[str, Any]) -> None:
+        obs = self.txt_obs.get("1.0", "end").strip()
+        prev_ans = self._get_step_answer(item)
+        if item["kind"] == "sgg":
+            self.db.save_inspection_sgg_answer(
+                inspection_id=self.active_inspection_id,
+                sgg_action_id=item["id"],
+                status=self.selected_status,
+                observation=obs,
+                action_description=self.e_action_desc.get(),
+                action_responsible=self.e_action_resp.get(),
+                action_deadline=self.e_action_deadline.get(),
+                action_status=self.cb_action_status.get(),
+                action_completed_at=prev_ans.get("action_completed_at", ""),
+            )
+            self.sgg_answers_map = self.db.get_inspection_sgg_answers_map(self.active_inspection_id)
+        else:
+            self.db.save_inspection_answer(
+                inspection_id=self.active_inspection_id,
+                item_id=item["id"],
+                status=self.selected_status,
+                observation=obs,
+                action_description=self.e_action_desc.get(),
+                action_responsible=self.e_action_resp.get(),
+                action_deadline=self.e_action_deadline.get(),
+                action_status=self.cb_action_status.get(),
+                action_completed_at=prev_ans.get("action_completed_at", ""),
+            )
+            self.answers_map = self.db.get_inspection_answers_map(self.active_inspection_id)
+
     def _save_current_answer(self) -> bool:
         if not self.selected_status:
             messagebox.showwarning(
@@ -574,21 +874,7 @@ class InspectionView(ctk.CTkScrollableFrame):
 
         self._save_header(silent=True)
         item = self.sequence_items[self.current_step_idx]
-        obs = self.txt_obs.get("1.0", "end").strip()
-        prev_ans = self.answers_map.get(item["id"], {})
-
-        self.db.save_inspection_answer(
-            inspection_id=self.active_inspection_id,
-            item_id=item["id"],
-            status=self.selected_status,
-            observation=obs,
-            action_description=self.e_action_desc.get(),
-            action_responsible=self.e_action_resp.get(),
-            action_deadline=self.e_action_deadline.get(),
-            action_status=self.cb_action_status.get(),
-            action_completed_at=prev_ans.get("action_completed_at", ""),
-        )
-        self.answers_map = self.db.get_inspection_answers_map(self.active_inspection_id)
+        self._persist_step_answer(item)
         return True
 
     def _go_prev(self) -> None:
@@ -634,19 +920,7 @@ class InspectionView(ctk.CTkScrollableFrame):
         self._save_header(silent=True)
         if self.selected_status:
             item = self.sequence_items[self.current_step_idx]
-            prev_ans = self.answers_map.get(item["id"], {})
-            self.db.save_inspection_answer(
-                inspection_id=self.active_inspection_id,
-                item_id=item["id"],
-                status=self.selected_status,
-                observation=self.txt_obs.get("1.0", "end").strip(),
-                action_description=self.e_action_desc.get(),
-                action_responsible=self.e_action_resp.get(),
-                action_deadline=self.e_action_deadline.get(),
-                action_status=self.cb_action_status.get(),
-                action_completed_at=prev_ans.get("action_completed_at", ""),
-            )
-            self.answers_map = self.db.get_inspection_answers_map(self.active_inspection_id)
+            self._persist_step_answer(item)
 
     def _attach_photo_from_pc(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -706,15 +980,26 @@ class InspectionView(ctk.CTkScrollableFrame):
                 sector=sector,
                 apply_stamp=True,
             )
-            self.db.add_inspection_photo(
-                inspection_id=self.active_inspection_id,
-                item_id=item["id"],
-                file_path=dest_path,
-                caption=caption,
-                sector=sector,
-                captured_at=captured_at,
-                actor=self.current_user,
-            )
+            if item["kind"] == "sgg":
+                self.db.add_inspection_sgg_photo(
+                    inspection_id=self.active_inspection_id,
+                    sgg_action_id=item["id"],
+                    file_path=dest_path,
+                    caption=caption,
+                    sector=sector,
+                    captured_at=captured_at,
+                    actor=self.current_user,
+                )
+            else:
+                self.db.add_inspection_photo(
+                    inspection_id=self.active_inspection_id,
+                    item_id=item["id"],
+                    file_path=dest_path,
+                    caption=caption,
+                    sector=sector,
+                    captured_at=captured_at,
+                    actor=self.current_user,
+                )
         except Exception as exc:
             messagebox.showerror("Erro ao processar foto", str(exc))
 
@@ -728,12 +1013,20 @@ class InspectionView(ctk.CTkScrollableFrame):
         if new_cap is None:
             return
         self._save_draft_before_photo_refresh()
-        self.db.update_photo_caption(photo["id"], new_cap)
+        item = self.sequence_items[self.current_step_idx]
+        if item["kind"] == "sgg":
+            self.db.update_sgg_photo_caption(photo["id"], new_cap)
+        else:
+            self.db.update_photo_caption(photo["id"], new_cap)
         self._render_inspection_screen()
 
     def _delete_photo(self, photo_id: int) -> None:
         if not messagebox.askyesno("Remover Foto", "Deseja remover esta foto de evidência?"):
             return
         self._save_draft_before_photo_refresh()
-        self.db.delete_inspection_photo(photo_id, actor=self.current_user)
+        item = self.sequence_items[self.current_step_idx]
+        if item["kind"] == "sgg":
+            self.db.delete_inspection_sgg_photo(photo_id, actor=self.current_user)
+        else:
+            self.db.delete_inspection_photo(photo_id, actor=self.current_user)
         self._render_inspection_screen()

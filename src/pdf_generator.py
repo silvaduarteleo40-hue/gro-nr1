@@ -82,12 +82,48 @@ def _scaled_rl_image(path: str, max_w: float, max_h: float) -> RLImage:
 def compute_inspection_metrics(
     sequence_items: List[Dict[str, Any]],
     answers_map: Dict[int, Dict[str, Any]],
+    sgg_actions: List[Dict[str, Any]] | None = None,
+    sgg_answers_map: Dict[int, Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     counts = {"CONFORME": 0, "NAO_CONFORME": 0, "PARCIAL": 0, "NA": 0, "": 0}
-    block_stats: Dict[int, Dict[str, Any]] = {}
+    block_stats: Dict[Any, Dict[str, Any]] = {}
     pending_actions: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     finished_actions: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     psy_items: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+
+    sgg_list = sgg_actions or []
+    sgg_map = sgg_answers_map or {}
+
+    if sgg_list:
+        block_stats["SGG"] = {
+            "code": "SGG",
+            "title": "0. Auditoria do Plano de Ação (SGG)",
+            "CONFORME": 0,
+            "NAO_CONFORME": 0,
+            "PARCIAL": 0,
+            "NA": 0,
+            "total": 0,
+        }
+        for act in sgg_list:
+            ans = sgg_map.get(act["id"], {})
+            st = ans.get("status", "")
+            counts[st] = counts.get(st, 0) + 1
+            block_stats["SGG"]["total"] += 1
+            if st in block_stats["SGG"]:
+                block_stats["SGG"][st] += 1
+
+            item_like = {
+                "id": act["id"],
+                "item_code": act["action_code"],
+                "question": act["description"],
+                "is_sgg": True,
+            }
+            has_action = bool((ans.get("action_description") or "").strip()) or st in ("NAO_CONFORME", "PARCIAL")
+            if has_action:
+                if ans.get("action_status") == "FINALIZADA":
+                    finished_actions.append((item_like, ans))
+                else:
+                    pending_actions.append((item_like, ans))
 
     for it in sequence_items:
         ans = answers_map.get(it["id"], {})
@@ -142,14 +178,21 @@ def generate_inspection_pdf(db: Database, inspection_id: int, actor: Dict[str, A
         raise ValueError("Inspeção não encontrada.")
 
     cfg = db.get_company_config()
-    seq_items = db.get_active_checklist_sequence()
+    seq_items = db.get_checklist_sequence_for_inspection(inspection_id)
     answers_map = db.get_inspection_answers_map(inspection_id)
+    sgg_actions = db.list_sgg_actions_for_client(insp.get("client_name", ""), only_active=True)
+    sgg_answers_map = db.get_inspection_sgg_answers_map(inspection_id)
     all_photos = db.list_inspection_photos(inspection_id)
     photos_by_item: Dict[int, List[Dict[str, Any]]] = {}
     for ph in all_photos:
         photos_by_item.setdefault(ph["item_id"], []).append(ph)
 
-    metrics = compute_inspection_metrics(seq_items, answers_map)
+    all_sgg_photos = db.list_inspection_sgg_photos(inspection_id)
+    sgg_photos_by_action: Dict[int, List[Dict[str, Any]]] = {}
+    for ph in all_sgg_photos:
+        sgg_photos_by_action.setdefault(ph["sgg_action_id"], []).append(ph)
+
+    metrics = compute_inspection_metrics(seq_items, answers_map, sgg_actions=sgg_actions, sgg_answers_map=sgg_answers_map)
 
     os.makedirs(REPORTS_DIR, exist_ok=True)
     date_part = (insp.get("visit_date") or datetime.now().strftime("%Y-%m-%d")).strip()
@@ -410,25 +453,21 @@ def generate_inspection_pdf(db: Database, inspection_id: int, actor: Dict[str, A
         story.append(Spacer(1, 0.5 * cm))
 
     # ==================== DETALHAMENTO DO CHECKLIST + FOTOS JUNTO AOS ITENS ====================
-    story.append(_p("4. DETALHAMENTO DO CHECKLIST NR-1 E EVIDÊNCIAS FOTOGRÁFICAS", st_h1))
+    story.append(_p("4. AUDITORIA DO PLANO SGG, CHECKLIST NR-1 E EVIDÊNCIAS FOTOGRÁFICAS", st_h1))
 
-    current_block = None
-    for it in seq_items:
-        if it["block_id"] != current_block:
-            current_block = it["block_id"]
-            story.append(_p(it["block_title"], st_h2))
-
-        ans = answers_map.get(it["id"], {})
+    def _render_audit_entry(code: str, title_text: str, extra_meta: str, ans: Dict[str, Any], photos_list: List[Dict[str, Any]]) -> None:
         st_code = ans.get("status", "")
         st_lbl, st_col = STATUS_LABEL.get(st_code, ("NÃO RESPONDIDO", C_MUTED))
 
         st_badge_style = ParagraphStyle("Badge", parent=st_bold, textColor=colors.white, alignment=TA_CENTER, fontSize=8)
         item_rows = [
             [
-                _p_html(f"<b>[{escape(it['item_code'])}]</b> {escape(it['question'])}", st_body),
+                _p_html(f"<b>[{escape(code)}]</b> {escape(title_text)}", st_body),
                 _p(st_lbl, st_badge_style),
             ]
         ]
+        if extra_meta:
+            item_rows.append([_p(extra_meta, st_small), ""])
         if ans.get("observation"):
             item_rows.append([_p_html(f"<b>Observação:</b> {escape(ans['observation'])}", st_small), ""])
         if ans.get("action_description"):
@@ -456,14 +495,12 @@ def generate_inspection_pdf(db: Database, inspection_id: int, actor: Dict[str, A
         item_tbl.setStyle(TableStyle(t_style))
 
         block_elements: List[Any] = [item_tbl]
-
-        # Fotos anexadas logo abaixo do item (2 por linha)
-        item_photos = [p for p in photos_by_item.get(it["id"], []) if p.get("file_path") and os.path.isfile(p["file_path"])]
-        if item_photos:
+        valid_photos = [p for p in photos_list if p.get("file_path") and os.path.isfile(p["file_path"])]
+        if valid_photos:
             photo_grid_rows = []
             pair_cells = []
             cell_w = usable_w / 2.0
-            for ph in item_photos:
+            for ph in valid_photos:
                 try:
                     img_flow = _scaled_rl_image(ph["file_path"], cell_w - 0.8 * cm, 5.2 * cm)
                     cap = ph.get("caption") or "Evidência fotográfica"
@@ -502,6 +539,38 @@ def generate_inspection_pdf(db: Database, inspection_id: int, actor: Dict[str, A
 
         block_elements.append(Spacer(1, 0.25 * cm))
         story.append(KeepTogether(block_elements))
+
+    # 1º: Ações importadas do SGG (auditadas primeiro!)
+    if sgg_actions:
+        story.append(_p("0. Auditoria do Plano de Ação PGR (Importado do SGG)", st_h2))
+        for act in sgg_actions:
+            meta_sgg = (
+                f"Tipo: {act.get('action_type', 'Ação')}  |  Prioridade: {act.get('priority', 'Média')}  |  "
+                f"Imediata: {act.get('immediate', 'N')}  |  Cronograma SGG: {act.get('schedule_text') or '-'}  |  "
+                f"Responsável: {act.get('responsible') or '-'}"
+            )
+            _render_audit_entry(
+                code=act["action_code"],
+                title_text=act["description"],
+                extra_meta=meta_sgg,
+                ans=sgg_answers_map.get(act["id"], {}),
+                photos_list=sgg_photos_by_action.get(act["id"], []),
+            )
+
+    # 2º: Blocos NR-1 padrão
+    current_block = None
+    for it in seq_items:
+        if it["block_id"] != current_block:
+            current_block = it["block_id"]
+            story.append(_p(it["block_title"], st_h2))
+
+        _render_audit_entry(
+            code=it["item_code"],
+            title_text=it["question"],
+            extra_meta="",
+            ans=answers_map.get(it["id"], {}),
+            photos_list=photos_by_item.get(it["id"], []),
+        )
 
     # ==================== PLANO DE AÇÃO CONSOLIDADO + AÇÕES FINALIZADAS ====================
     story.append(PageBreak())

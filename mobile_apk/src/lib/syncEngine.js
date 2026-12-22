@@ -19,16 +19,18 @@ import {
 } from "./storage";
 
 async function buildPendingPayload() {
-  const [visits, inspections, answers, medias] = await Promise.all([
+  const [visits, inspections, answers, sggAnswers, medias] = await Promise.all([
     getAll("scheduled_visits"),
     getAll("inspections"),
     getAll("inspection_answers"),
+    getAll("inspection_sgg_answers"),
     getAll("media_blobs"),
   ]);
 
   const pendingVisits = visits.filter((v) => v.sync_status === "PENDING");
   const pendingInspections = inspections.filter((i) => i.sync_status !== "SYNCED");
   const pendingAnswers = answers.filter((a) => a.sync_status !== "SYNCED");
+  const pendingSggAnswers = sggAnswers.filter((a) => a.sync_status !== "SYNCED");
   const pendingPhotosMeta = medias
     .filter((m) => m.file_type === "photo" && m.meta_sync_status !== "SYNCED")
     .map((m) => ({
@@ -51,6 +53,7 @@ async function buildPendingPayload() {
     pendingVisits,
     pendingInspections,
     pendingAnswers,
+    pendingSggAnswers,
     pendingPhotosMeta,
     pendingMediaBlobs,
   };
@@ -78,12 +81,18 @@ export async function syncViaLocalWifi({ host, port, pin, inspectorUsername = ""
     throw new Error(pingRes.status === 401 ? "PIN incorreto ou expirado no PC." : `Erro HTTP ${pingRes.status} no PC.`);
   }
 
-  // 2. Push de vistorias, respostas e metadados pendentes
-  const { pendingVisits, pendingInspections, pendingAnswers, pendingPhotosMeta, pendingMediaBlobs } =
+  // 2. Push de vistorias, respostas, auditoria SGG e metadados pendentes
+  const { pendingVisits, pendingInspections, pendingAnswers, pendingSggAnswers, pendingPhotosMeta, pendingMediaBlobs } =
     await buildPendingPayload();
 
   let pushedRecords = 0;
-  if (pendingVisits.length || pendingInspections.length || pendingAnswers.length || pendingPhotosMeta.length) {
+  if (
+    pendingVisits.length ||
+    pendingInspections.length ||
+    pendingAnswers.length ||
+    pendingSggAnswers.length ||
+    pendingPhotosMeta.length
+  ) {
     const pushRes = await fetch(`${baseUrl}/api/sync/push`, {
       method: "POST",
       headers: { ...authHeaders, "Content-Type": "application/json" },
@@ -91,6 +100,7 @@ export async function syncViaLocalWifi({ host, port, pin, inspectorUsername = ""
         scheduled_visits: pendingVisits,
         inspections: pendingInspections,
         inspection_answers: pendingAnswers,
+        inspection_sgg_answers: pendingSggAnswers,
         inspection_photos: pendingPhotosMeta,
       }),
     });
@@ -115,6 +125,11 @@ export async function syncViaLocalWifi({ host, port, pin, inspectorUsername = ""
     for (const a of pendingAnswers) {
       if ((confirmed.inspection_answers || []).includes(a.sync_uuid)) {
         await putRecord("inspection_answers", { ...a, sync_status: "SYNCED", synced_at: now });
+      }
+    }
+    for (const sa of pendingSggAnswers) {
+      if ((confirmed.inspection_sgg_answers || []).includes(sa.sync_uuid)) {
+        await putRecord("inspection_sgg_answers", { ...sa, sync_status: "SYNCED", synced_at: now });
       }
     }
     for (const m of pendingMediaBlobs) {
@@ -163,6 +178,7 @@ export async function syncViaLocalWifi({ host, port, pin, inspectorUsername = ""
   const pkg = pullBody.package;
   await replaceStore("checklist_blocks", pkg.checklist_blocks || []);
   await replaceStore("checklist_items", pkg.checklist_items || []);
+  await replaceStore("client_sgg_actions", pkg.client_sgg_actions || []);
   await replaceStore(
     "scheduled_visits",
     (pkg.scheduled_visits || []).map((v) => ({ ...v, sync_status: "SYNCED" }))
@@ -361,6 +377,7 @@ export async function syncViaSupabaseCloud({ cloudUrl, anonKey, accessToken, aut
         client_sig_doc: i.client_sig_doc || "",
         client_signed_at: i.client_signed_at || "",
         client_sig_hash: i.client_sig_hash || "",
+        return_visit_date: i.return_visit_date || "",
         origin_device_id: i.origin_device_id || "",
         updated_at: i.updated_at || now,
       })),

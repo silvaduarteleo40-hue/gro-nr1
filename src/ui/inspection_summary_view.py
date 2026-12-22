@@ -106,9 +106,11 @@ class InspectionSummaryView(ctk.CTkScrollableFrame):
             return
 
         cfg = self.db.get_company_config()
-        seq_items = self.db.get_active_checklist_sequence()
+        seq_items = self.db.get_checklist_sequence_for_inspection(self.inspection_id)
         answers_map = self.db.get_inspection_answers_map(self.inspection_id)
-        metrics = compute_inspection_metrics(seq_items, answers_map)
+        sgg_actions = self.db.list_sgg_actions_for_client(insp.get("client_name", ""), only_active=True)
+        sgg_answers_map = self.db.get_inspection_sgg_answers_map(self.inspection_id)
+        metrics = compute_inspection_metrics(seq_items, answers_map, sgg_actions=sgg_actions, sgg_answers_map=sgg_answers_map)
         self.last_pdf_path = insp.get("pdf_path") or ""
 
         # Barra superior
@@ -381,6 +383,7 @@ class InspectionSummaryView(ctk.CTkScrollableFrame):
         ctk.CTkLabel(row, text=badge, font=FONT_SMALL, text_color=badge_col).pack(side="left", padx=8)
 
         if not finished and ans.get("id"):
+            is_sgg = bool(it.get("is_sgg"))
             ctk.CTkButton(
                 row,
                 text="Marcar Finalizada ✔",
@@ -389,11 +392,14 @@ class InspectionSummaryView(ctk.CTkScrollableFrame):
                 hover_color=COLOR_ACCENT_HOVER,
                 width=140,
                 height=30,
-                command=lambda aid=ans["id"]: self._mark_action_done(aid),
+                command=lambda aid=ans["id"], sgg=is_sgg: self._mark_action_done(aid, sgg),
             ).pack(side="right", padx=10, pady=8)
 
-    def _mark_action_done(self, answer_id: int) -> None:
-        self.db.update_answer_action_status(answer_id, "FINALIZADA", actor=self.current_user)
+    def _mark_action_done(self, answer_id: int, is_sgg: bool = False) -> None:
+        if is_sgg:
+            self.db.update_sgg_answer_action_status(answer_id, "FINALIZADA", actor=self.current_user)
+        else:
+            self.db.update_answer_action_status(answer_id, "FINALIZADA", actor=self.current_user)
         self._build_ui()
 
     def _save_signatures(self, silent: bool = False) -> bool:
