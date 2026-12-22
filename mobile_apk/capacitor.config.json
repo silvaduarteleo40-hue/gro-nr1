@@ -1,0 +1,9 @@
+{
+  "appId": "br.com.gronr1.campo",
+  "appName": "GRO NR-1 Campo",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  }
+}
