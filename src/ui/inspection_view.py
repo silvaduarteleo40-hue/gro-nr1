@@ -1,7 +1,10 @@
 from datetime import datetime
+import os
 import customtkinter as ctk
-from tkinter import messagebox
-from typing import Dict, Any, List, Optional
+from tkinter import filedialog, messagebox, simpledialog
+from typing import Callable, Dict, Any, List, Optional
+
+from PIL import Image
 
 from src.config import (
     COLOR_ACCENT,
@@ -16,6 +19,9 @@ from src.config import (
     COLOR_WARNING,
 )
 from src.database import Database
+from src.photo_service import has_opencv_camera, process_and_save_photo
+from src.ui.camera_dialog import CameraCaptureDialog
+from src.ui.inspection_summary_view import InspectionSummaryView
 from src.ui.theme import FONT_BODY, FONT_BUTTON, FONT_SECTION, FONT_SMALL, FONT_TITLE
 
 STATUS_OPTIONS = [
@@ -43,17 +49,20 @@ class InspectionView(ctk.CTkScrollableFrame):
         db: Database,
         current_user: Dict[str, Any],
         initial_inspection_id: Optional[int] = None,
+        on_open_summary: Optional[Callable[[int], None]] = None,
     ):
         super().__init__(master, fg_color=COLOR_BG_MAIN)
         self.db = db
         self.current_user = current_user
         self.is_admin = current_user["role"] == "ADM"
+        self.on_open_summary = on_open_summary
 
         self.active_inspection_id: Optional[int] = initial_inspection_id
         self.sequence_items: List[Dict[str, Any]] = []
         self.answers_map: Dict[int, Dict[str, Any]] = {}
         self.current_step_idx: int = 0
         self.selected_status: str = ""
+        self._photo_thumb_refs: List[ctk.CTkImage] = []
 
         if self.active_inspection_id:
             self._open_inspection(self.active_inspection_id)
@@ -120,14 +129,24 @@ class InspectionView(ctk.CTkScrollableFrame):
 
             ctk.CTkButton(
                 row,
+                text="Resumo / Assinar / PDF",
+                font=FONT_SMALL,
+                fg_color=COLOR_INFO,
+                width=155,
+                height=34,
+                command=lambda iid=ins["id"]: self._open_summary(iid),
+            ).pack(side="right", padx=(4, 12), pady=8)
+
+            ctk.CTkButton(
+                row,
                 text="Abrir Checklist",
                 font=FONT_SMALL,
                 fg_color=COLOR_ACCENT if ins["status"] == "EM_ANDAMENTO" else COLOR_PRIMARY,
                 hover_color=COLOR_ACCENT_HOVER,
-                width=130,
+                width=125,
                 height=34,
                 command=lambda iid=ins["id"]: self._open_inspection(iid),
-            ).pack(side="right", padx=12, pady=8)
+            ).pack(side="right", padx=4, pady=8)
 
         ctk.CTkLabel(card, text="", height=10).pack()
 
@@ -175,6 +194,16 @@ class InspectionView(ctk.CTkScrollableFrame):
             font=FONT_TITLE,
             text_color=COLOR_PRIMARY,
         ).pack(side="left", padx=16)
+
+        ctk.CTkButton(
+            top,
+            text="Resumo / Assinar / PDF ▸",
+            font=FONT_SMALL,
+            fg_color=COLOR_INFO,
+            width=180,
+            height=34,
+            command=lambda iid=insp["id"]: self._open_summary(iid),
+        ).pack(side="right")
 
         # Cartão Dados da Unidade Avaliada (com trava de data)
         hdr_card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
@@ -283,7 +312,25 @@ class InspectionView(ctk.CTkScrollableFrame):
             text_color=COLOR_TEXT,
             wraplength=820,
             justify="left",
-        ).pack(anchor="w", padx=20, pady=(0, 14))
+        ).pack(anchor="w", padx=20, pady=(0, 12))
+
+        # Blindagem LGPD + Checklist Humanizado para itens psicossociais (NR-1 Portaria 1.419/2024)
+        q_lower = (item["question"] or "").lower()
+        if "psicossoc" in q_lower or "assédio" in q_lower or "sobrecarga" in q_lower:
+            psy_box = ctk.CTkFrame(q_card, fg_color="#EBF8FF", corner_radius=8)
+            psy_box.pack(fill="x", padx=20, pady=(0, 12))
+            ctk.CTkLabel(
+                psy_box,
+                text=(
+                    "💙 Checklist Humanizado (NR-1 / LGPD): avalie condições do processo e do ambiente "
+                    "(ritmo, metas, sobrecarga, autonomia, suporte da liderança e clima do setor). "
+                    "Nunca registre nomes ou diagnósticos individuais de saúde mental."
+                ),
+                font=FONT_SMALL,
+                text_color=COLOR_PRIMARY,
+                wraplength=780,
+                justify="left",
+            ).pack(anchor="w", padx=14, pady=10)
 
         # Botões de Status
         self.selected_status = ans.get("status", "")
@@ -358,13 +405,102 @@ class InspectionView(ctk.CTkScrollableFrame):
                 text_color=COLOR_ACCENT,
             ).pack(anchor="w", padx=14, pady=(0, 8))
 
-        # Aviso do Marco 3 (Evidências Fotográficas)
+        # Painel de Evidências Fotográficas (Marco 3: Câmera + Anexo do PC + Legenda + Carimbo Automático)
+        photos_box = ctk.CTkFrame(q_card, fg_color="#F8FAFC", corner_radius=8)
+        photos_box.pack(fill="x", padx=20, pady=(0, 14))
+
+        ph_top = ctk.CTkFrame(photos_box, fg_color="transparent")
+        ph_top.pack(fill="x", padx=14, pady=(10, 8))
+
+        item_photos = self.db.list_inspection_photos(self.active_inspection_id, item["id"])
         ctk.CTkLabel(
-            q_card,
-            text="📷 Evidências Fotográficas (Câmera + Anexo do PC) serão integradas diretamente neste item no Marco 3.",
+            ph_top,
+            text=f"📷 Evidências Fotográficas deste Item ({len(item_photos)})",
+            font=FONT_SECTION,
+            text_color=COLOR_PRIMARY,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            ph_top,
+            text="🖼️ Anexar do PC",
             font=FONT_SMALL,
-            text_color=COLOR_TEXT_MUTED,
-        ).pack(anchor="w", padx=20, pady=(0, 12))
+            fg_color=COLOR_PRIMARY,
+            width=130,
+            height=34,
+            command=self._attach_photo_from_pc,
+        ).pack(side="right", padx=(6, 0))
+
+        ctk.CTkButton(
+            ph_top,
+            text="📷 Tirar Foto (Câmera)",
+            font=FONT_SMALL,
+            fg_color=COLOR_ACCENT,
+            hover_color=COLOR_ACCENT_HOVER,
+            width=155,
+            height=34,
+            command=self._capture_photo_from_camera,
+        ).pack(side="right")
+
+        self._photo_thumb_refs.clear()
+        if not item_photos:
+            ctk.CTkLabel(
+                photos_box,
+                text="Nenhuma foto anexada a este item. As fotos recebem carimbo automático de data/hora + setor e entram no PDF abaixo deste item.",
+                font=FONT_SMALL,
+                text_color=COLOR_TEXT_MUTED,
+                wraplength=780,
+                justify="left",
+            ).pack(anchor="w", padx=14, pady=(0, 12))
+        else:
+            for ph in item_photos:
+                p_row = ctk.CTkFrame(photos_box, fg_color="#FFFFFF", corner_radius=6)
+                p_row.pack(fill="x", padx=14, pady=(0, 8))
+
+                # Miniatura
+                if ph["file_path"] and os.path.isfile(ph["file_path"]):
+                    try:
+                        with Image.open(ph["file_path"]) as im:
+                            im.thumbnail((110, 82), Image.Resampling.LANCZOS)
+                            ctk_im = ctk.CTkImage(light_image=im.copy(), dark_image=im.copy(), size=im.size)
+                            self._photo_thumb_refs.append(ctk_im)
+                            ctk.CTkLabel(p_row, text="", image=ctk_im).pack(side="left", padx=10, pady=8)
+                    except Exception:
+                        ctk.CTkLabel(p_row, text="[Foto]", font=FONT_SMALL, text_color=COLOR_TEXT_MUTED, width=90).pack(side="left", padx=10)
+                else:
+                    ctk.CTkLabel(p_row, text="[Arquivo não\nencontrado]", font=FONT_SMALL, text_color=COLOR_WARNING, width=90).pack(side="left", padx=10)
+
+                meta_txt = (
+                    f"Legenda: {ph['caption'] or '(sem legenda)'}\n"
+                    f"Data/Hora: {ph['captured_at']}  |  Setor: {ph['sector'] or 'Não informado'}"
+                )
+                ctk.CTkLabel(
+                    p_row,
+                    text=meta_txt,
+                    font=FONT_SMALL,
+                    text_color=COLOR_TEXT,
+                    justify="left",
+                    wraplength=470,
+                ).pack(side="left", padx=8, pady=8, fill="x", expand=True)
+
+                ctk.CTkButton(
+                    p_row,
+                    text="Remover",
+                    font=FONT_SMALL,
+                    fg_color=COLOR_DANGER,
+                    width=80,
+                    height=30,
+                    command=lambda pid=ph["id"]: self._delete_photo(pid),
+                ).pack(side="right", padx=(4, 10), pady=8)
+
+                ctk.CTkButton(
+                    p_row,
+                    text="Legenda",
+                    font=FONT_SMALL,
+                    fg_color=COLOR_PRIMARY,
+                    width=80,
+                    height=30,
+                    command=lambda photo=ph: self._edit_photo_caption(photo),
+                ).pack(side="right", padx=4, pady=8)
 
         # Navegação sequencial
         nav = ctk.CTkFrame(q_card, fg_color="transparent")
@@ -472,7 +608,132 @@ class InspectionView(ctk.CTkScrollableFrame):
             self.db.mark_inspection_finished(self.active_inspection_id, actor=self.current_user)
             messagebox.showinfo(
                 "Checklist Concluído",
-                "Todos os itens do checklist sequencial foram salvos e a inspeção foi marcada como FINALIZADA!\n\n"
-                "Você pode reabri-la a qualquer momento para atualizar o status de ações para FINALIZADA.",
+                "Todos os itens do checklist sequencial foram salvos!\n\n"
+                "Avançando para a tela de Resumo Executivo, Assinatura Dupla e Geração de PDF.",
             )
-            self._build_list_screen()
+            self._open_summary(self.active_inspection_id)
+
+    def _open_summary(self, inspection_id: int) -> None:
+        if self.on_open_summary:
+            self.on_open_summary(inspection_id)
+            return
+        self._clear()
+        self.active_inspection_id = inspection_id
+        summary = InspectionSummaryView(
+            self,
+            self.db,
+            self.current_user,
+            inspection_id=inspection_id,
+            on_back=self._build_list_screen,
+            on_edit_checklist=self._open_inspection,
+        )
+        summary.pack(fill="both", expand=True)
+
+    # ==================== EVIDÊNCIAS FOTOGRÁFICAS (MARCO 3) ====================
+    def _save_draft_before_photo_refresh(self) -> None:
+        self._save_header(silent=True)
+        if self.selected_status:
+            item = self.sequence_items[self.current_step_idx]
+            prev_ans = self.answers_map.get(item["id"], {})
+            self.db.save_inspection_answer(
+                inspection_id=self.active_inspection_id,
+                item_id=item["id"],
+                status=self.selected_status,
+                observation=self.txt_obs.get("1.0", "end").strip(),
+                action_description=self.e_action_desc.get(),
+                action_responsible=self.e_action_resp.get(),
+                action_deadline=self.e_action_deadline.get(),
+                action_status=self.cb_action_status.get(),
+                action_completed_at=prev_ans.get("action_completed_at", ""),
+            )
+            self.answers_map = self.db.get_inspection_answers_map(self.active_inspection_id)
+
+    def _attach_photo_from_pc(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Selecione a(s) fotografia(s) de evidência",
+            filetypes=[("Imagens", "*.jpg;*.jpeg;*.png;*.webp;*.bmp")],
+        )
+        if not paths:
+            return
+        self._save_draft_before_photo_refresh()
+        for src_path in paths:
+            self._save_photo_source(src_path)
+        self._render_inspection_screen()
+
+    def _capture_photo_from_camera(self) -> None:
+        if has_opencv_camera():
+            self._save_draft_before_photo_refresh()
+            dlg = CameraCaptureDialog(self.winfo_toplevel())
+            self.wait_window(dlg)
+            if dlg.captured_temp_path and os.path.isfile(dlg.captured_temp_path):
+                try:
+                    self._save_photo_source(dlg.captured_temp_path)
+                finally:
+                    try:
+                        os.remove(dlg.captured_temp_path)
+                    except OSError:
+                        pass
+                self._render_inspection_screen()
+            return
+
+        # Fallback elegante caso opencv-python não esteja instalado: abre a Câmera nativa do Windows
+        open_win_cam = messagebox.askyesno(
+            "Câmera do Windows",
+            "O módulo OpenCV (webcam embutida) não está instalado neste ambiente.\n\n"
+            "Deseja abrir o aplicativo Câmera do Windows para tirar a foto e depois clicar em 'Anexar do PC'?",
+        )
+        if open_win_cam:
+            try:
+                os.startfile("microsoft.windows.camera:")
+            except Exception as exc:
+                messagebox.showerror("Erro ao abrir Câmera", str(exc))
+
+    def _save_photo_source(self, src_path: str) -> None:
+        item = self.sequence_items[self.current_step_idx]
+        sector = self.e_sector.get().strip()
+        caption = simpledialog.askstring(
+            f"Legenda da Evidência — Item {item['item_code']}",
+            "Digite a legenda / descrição técnica para esta foto (opcional):",
+            parent=self,
+        )
+        if caption is None:
+            caption = ""
+        try:
+            dest_path, file_hash, file_size, captured_at = process_and_save_photo(
+                source_path=src_path,
+                inspection_id=self.active_inspection_id,
+                item_code=item["item_code"],
+                sector=sector,
+                apply_stamp=True,
+            )
+            self.db.add_inspection_photo(
+                inspection_id=self.active_inspection_id,
+                item_id=item["id"],
+                file_path=dest_path,
+                caption=caption,
+                sector=sector,
+                captured_at=captured_at,
+                actor=self.current_user,
+            )
+        except Exception as exc:
+            messagebox.showerror("Erro ao processar foto", str(exc))
+
+    def _edit_photo_caption(self, photo: Dict[str, Any]) -> None:
+        new_cap = simpledialog.askstring(
+            "Editar Legenda da Foto",
+            "Legenda / descrição técnica:",
+            initialvalue=photo.get("caption", ""),
+            parent=self,
+        )
+        if new_cap is None:
+            return
+        self._save_draft_before_photo_refresh()
+        self.db.update_photo_caption(photo["id"], new_cap)
+        self._render_inspection_screen()
+
+    def _delete_photo(self, photo_id: int) -> None:
+        if not messagebox.askyesno("Remover Foto", "Deseja remover esta foto de evidência?"):
+            return
+        self._save_draft_before_photo_refresh()
+        self.db.delete_inspection_photo(photo_id, actor=self.current_user)
+        self._render_inspection_screen()

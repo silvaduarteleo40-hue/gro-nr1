@@ -29,14 +29,16 @@ class LoginView(ctk.CTkFrame):
         for w in self.winfo_children():
             w.destroy()
 
-        # Faixa superior institucional
+        # Faixa superior institucional (White-Label dinâmico via company_config)
+        cfg = self.db.get_company_config()
+        company_banner = (cfg.get("company_name") or "").strip() or "CONSULTORIA DE SEGURANÇA DO TRABALHO"
         banner = ctk.CTkFrame(self, fg_color=COLOR_PRIMARY, corner_radius=0, height=110)
         banner.pack(fill="x")
         banner.pack_propagate(False)
 
         ctk.CTkLabel(
             banner,
-            text="FGS ENGENHARIA DE SEGURANÇA E MEDICINA OCUPACIONAL",
+            text=company_banner,
             font=FONT_SECTION,
             text_color="#CBD5E0",
         ).pack(pady=(22, 2))

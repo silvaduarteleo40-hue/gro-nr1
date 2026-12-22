@@ -766,6 +766,9 @@ class SupabaseCloudSyncClient:
         self.cloud_url = cloud_url.strip().rstrip("/")
         self.anon_key = anon_key.strip()
         self.access_token: str = ""
+        self.user_id: str = ""
+        self.tenant_id: str = ""
+        self.profile_sync_uuid: str = ""
 
     def _request_json(
         self,
@@ -808,6 +811,16 @@ class SupabaseCloudSyncClient:
         if not token:
             raise RuntimeError("Autenticacao Supabase nao retornou token de sessao.")
         self.access_token = token
+        self.user_id = (data.get("user") or {}).get("id") or ""
+
+        # Descobre automaticamente o tenant_id do usuario autenticado (Multi-Tenant)
+        _, profs = self._request_json("GET", "/rest/v1/profiles?select=tenant_id,sync_uuid,role,active&limit=1")
+        if not isinstance(profs, list) or not profs or not profs[0].get("tenant_id"):
+            raise RuntimeError(
+                "Usuario autenticado sem perfil/tenant ativo em public.profiles (ou consultoria suspensa)."
+            )
+        self.tenant_id = profs[0]["tenant_id"]
+        self.profile_sync_uuid = profs[0].get("sync_uuid") or ""
         return data
 
     def _upsert_table(self, table: str, rows: List[Dict[str, Any]]) -> int:
@@ -828,7 +841,7 @@ class SupabaseCloudSyncClient:
         ctype = "image/png" if ext == ".png" else "image/jpeg"
         with open(local_path, "rb") as f:
             raw = f.read()
-        url = f"{self.cloud_url}/storage/v1/object/fgs-evidencias/{urlparse.quote(storage_path, safe='/')}"
+        url = f"{self.cloud_url}/storage/v1/object/gro-evidencias/{urlparse.quote(storage_path, safe='/')}"
         headers = {
             "apikey": self.anon_key,
             "Authorization": f"Bearer {self.access_token}",
@@ -839,21 +852,50 @@ class SupabaseCloudSyncClient:
         with urlrequest.urlopen(req, timeout=30) as resp:
             return 200 <= resp.status < 300
 
+    def _download_storage_file(self, storage_path: str, dest_path: str, expected_hash: str = "") -> bool:
+        if not storage_path:
+            return False
+        if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
+            return False
+        url = f"{self.cloud_url}/storage/v1/object/gro-evidencias/{urlparse.quote(storage_path, safe='/')}"
+        headers = {
+            "apikey": self.anon_key,
+            "Authorization": f"Bearer {self.access_token}",
+        }
+        req = urlrequest.Request(url, headers=headers, method="GET")
+        try:
+            with urlrequest.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with open(dest_path, "wb") as f:
+                f.write(data)
+            if expected_hash:
+                actual = compute_file_sha256(dest_path)
+                if not hmac.compare_digest(actual, expected_hash.lower()):
+                    os.remove(dest_path)
+                    return False
+            return True
+        except Exception:
+            return False
+
     def sync_now(self) -> Dict[str, Any]:
-        """Executa sincronizacao bidirecional (PUSH de pendentes + PULL de novidades do APK)."""
-        if not self.access_token:
+        """Executa sincronizacao bidirecional Multi-Tenant (PUSH completo + PULL + download de midias)."""
+        if not self.access_token or not self.tenant_id:
             raise RuntimeError("Faca login no Supabase antes de sincronizar.")
 
         state = self.db.get_sync_state()
         since = state.get("last_cloud_sync_at") or ""
         pushed = 0
         files_up = 0
+        files_down = 0
+        tid = self.tenant_id
 
-        # 1. PUSH: enviar registros pendentes do PC para o Supabase
+        # 1. PUSH: enviar registros pendentes do PC para o Supabase (sempre com tenant_id)
         with self.db._connect() as conn:
             blocks = [
                 {
                     "sync_uuid": r["sync_uuid"],
+                    "tenant_id": tid,
                     "code": r["code"],
                     "title": r["title"],
                     "description": r["description"],
@@ -867,6 +909,7 @@ class SupabaseCloudSyncClient:
             items = [
                 {
                     "sync_uuid": r["sync_uuid"],
+                    "tenant_id": tid,
                     "block_sync_uuid": r["block_sync_uuid"],
                     "item_code": r["item_code"],
                     "question": r["question"],
@@ -887,6 +930,7 @@ class SupabaseCloudSyncClient:
             clients = [
                 {
                     "sync_uuid": r["sync_uuid"],
+                    "tenant_id": tid,
                     "name": r["name"],
                     "cnpj": r["cnpj"],
                     "address": r["address"],
@@ -901,6 +945,7 @@ class SupabaseCloudSyncClient:
             visits = [
                 {
                     "sync_uuid": r["sync_uuid"],
+                    "tenant_id": tid,
                     "client_sync_uuid": r["client_sync_uuid"],
                     "client_name": r["client_name"],
                     "client_cnpj": r["client_cnpj"],
@@ -923,6 +968,48 @@ class SupabaseCloudSyncClient:
                     LEFT JOIN clients c ON c.id = sv.client_id
                     LEFT JOIN users u ON u.id = sv.inspector_id
                     WHERE sv.sync_status != 'SYNCED'
+                    """
+                ).fetchall()
+            ]
+            insps_pending = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT i.*, sv.sync_uuid AS visit_sync_uuid,
+                           rv.sync_uuid AS return_visit_sync_uuid,
+                           u.sync_uuid AS inspector_sync_uuid, u.username AS inspector_username
+                    FROM inspections i
+                    LEFT JOIN scheduled_visits sv ON sv.id = i.visit_id
+                    LEFT JOIN scheduled_visits rv ON rv.id = i.return_visit_id
+                    LEFT JOIN users u ON u.id = i.inspector_id
+                    WHERE i.sync_status != 'SYNCED'
+                    """
+                ).fetchall()
+            ]
+            answers_pending = [
+                {
+                    "sync_uuid": r["sync_uuid"],
+                    "tenant_id": tid,
+                    "inspection_sync_uuid": r["inspection_sync_uuid"],
+                    "item_sync_uuid": r["item_sync_uuid"],
+                    "status": r["status"],
+                    "observation": r["observation"],
+                    "action_description": r["action_description"],
+                    "action_responsible": r["action_responsible"],
+                    "action_deadline": r["action_deadline"],
+                    "action_status": r["action_status"],
+                    "action_completed_at": r["action_completed_at"],
+                    "answered_at": r["answered_at"],
+                    "origin_device_id": r["origin_device_id"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in conn.execute(
+                    """
+                    SELECT ia.*, i.sync_uuid AS inspection_sync_uuid, ci.sync_uuid AS item_sync_uuid
+                    FROM inspection_answers ia
+                    JOIN inspections i ON i.id = ia.inspection_id
+                    JOIN checklist_items ci ON ci.id = ia.item_id
+                    WHERE ia.sync_status != 'SYNCED'
                     """
                 ).fetchall()
             ]
@@ -949,15 +1036,72 @@ class SupabaseCloudSyncClient:
                 pushed += self._upsert_table(tbl, rows)
                 self.db.mark_records_synced(tbl, [r["sync_uuid"] for r in rows])
 
+        if insps_pending:
+            insp_rows = []
+            for ins in insps_pending:
+                insp_sig_storage = ""
+                if ins.get("inspector_sig_path") and os.path.isfile(ins["inspector_sig_path"]):
+                    insp_sig_storage = f"{tid}/assinaturas/{ins['sync_uuid']}_tecnico.png"
+                    if self._upload_storage_file(insp_sig_storage, ins["inspector_sig_path"]):
+                        files_up += 1
+                cli_sig_storage = ""
+                if ins.get("client_sig_path") and os.path.isfile(ins["client_sig_path"]):
+                    cli_sig_storage = f"{tid}/assinaturas/{ins['sync_uuid']}_cliente.png"
+                    if self._upload_storage_file(cli_sig_storage, ins["client_sig_path"]):
+                        files_up += 1
+
+                insp_rows.append(
+                    {
+                        "sync_uuid": ins["sync_uuid"],
+                        "tenant_id": tid,
+                        "visit_sync_uuid": ins["visit_sync_uuid"],
+                        "client_name": ins["client_name"],
+                        "client_cnpj": ins["client_cnpj"],
+                        "unit_sector": ins["unit_sector"],
+                        "companion_name": ins["companion_name"],
+                        "visit_date": ins["visit_date"],
+                        "date_locked": bool(ins["date_locked"]),
+                        "scope_notes": ins["scope_notes"],
+                        "inspector_sync_uuid": ins["inspector_sync_uuid"] or self.profile_sync_uuid or None,
+                        "inspector_username": ins["inspector_username"] or "",
+                        "status": ins["status"],
+                        "inspector_sig_storage_path": insp_sig_storage,
+                        "inspector_sig_hash": ins.get("inspector_sig_hash") or "",
+                        "inspector_sig_name": ins.get("inspector_sig_name") or "",
+                        "inspector_sig_role": ins.get("inspector_sig_role") or "",
+                        "inspector_sig_doc": ins.get("inspector_sig_doc") or "",
+                        "inspector_signed_at": ins.get("inspector_signed_at") or "",
+                        "client_sig_storage_path": cli_sig_storage,
+                        "client_sig_hash": ins.get("client_sig_hash") or "",
+                        "client_sig_name": ins.get("client_sig_name") or "",
+                        "client_sig_role": ins.get("client_sig_role") or "",
+                        "client_sig_doc": ins.get("client_sig_doc") or "",
+                        "client_signed_at": ins.get("client_signed_at") or "",
+                        "return_visit_date": ins.get("return_visit_date") or "",
+                        "return_visit_sync_uuid": ins.get("return_visit_sync_uuid"),
+                        "origin_device_id": ins["origin_device_id"],
+                        "updated_at": ins["updated_at"],
+                    }
+                )
+            pushed += self._upsert_table("inspections", insp_rows)
+            self.db.mark_records_synced("inspections", [r["sync_uuid"] for r in insp_rows])
+
+        if answers_pending:
+            pushed += self._upsert_table("inspection_answers", answers_pending)
+            self.db.mark_records_synced("inspection_answers", [r["sync_uuid"] for r in answers_pending])
+
         if photos_pending:
             photo_rows = []
             for p in photos_pending:
-                storage_path = p["remote_url"] or f"fotos/{p['inspection_sync_uuid']}/{p['sync_uuid']}.jpg"
+                storage_path = p["remote_url"] or f"{tid}/fotos/{p['inspection_sync_uuid']}/{p['sync_uuid']}.jpg"
+                if not storage_path.startswith(f"{tid}/"):
+                    storage_path = f"{tid}/fotos/{p['inspection_sync_uuid']}/{p['sync_uuid']}.jpg"
                 if self._upload_storage_file(storage_path, p["file_path"]):
                     files_up += 1
                 photo_rows.append(
                     {
                         "sync_uuid": p["sync_uuid"],
+                        "tenant_id": tid,
                         "inspection_sync_uuid": p["inspection_sync_uuid"],
                         "item_sync_uuid": p["item_sync_uuid"],
                         "storage_path": storage_path,
@@ -973,25 +1117,58 @@ class SupabaseCloudSyncClient:
             pushed += self._upsert_table("inspection_photos", photo_rows)
             self.db.mark_records_synced("inspection_photos", [r["sync_uuid"] for r in photo_rows])
 
-        # 2. PULL: baixar atualizacoes vindas dos APKs na nuvem
+        # 2. PULL: baixar atualizacoes vindas de outros PCs/APKs do mesmo tenant (RLS ja isola por tenant_id)
         q_filter = f"&updated_at=gte.{urlparse.quote(since)}" if since else ""
         _, inc_visits = self._request_json("GET", f"/rest/v1/scheduled_visits?select=*{q_filter}")
         _, inc_insps = self._request_json("GET", f"/rest/v1/inspections?select=*{q_filter}")
         _, inc_answers = self._request_json("GET", f"/rest/v1/inspection_answers?select=*{q_filter}")
         _, inc_photos = self._request_json("GET", f"/rest/v1/inspection_photos?select=*{q_filter}")
 
+        inc_insps_list = inc_insps if isinstance(inc_insps, list) else []
+        inc_photos_list = inc_photos if isinstance(inc_photos, list) else []
+
         merge_res = apply_incoming_payload(
             self.db,
             {
                 "scheduled_visits": inc_visits if isinstance(inc_visits, list) else [],
-                "inspections": inc_insps if isinstance(inc_insps, list) else [],
+                "inspections": inc_insps_list,
                 "inspection_answers": inc_answers if isinstance(inc_answers, list) else [],
-                "inspection_photos": inc_photos if isinstance(inc_photos, list) else [],
+                "inspection_photos": inc_photos_list,
             },
             channel="CLOUD",
             peer_device_id="SUPABASE",
         )
 
+        # 3. Download automatico de fotos e assinaturas que faltam neste PC (para gerar PDF completo)
+        with self.db._connect() as conn:
+            for ph in inc_photos_list:
+                spath = (ph.get("storage_path") or "").strip()
+                suuid = (ph.get("sync_uuid") or "").strip()
+                if not spath or not suuid:
+                    continue
+                local_dest = os.path.join(PHOTOS_DIR, f"{suuid[:12]}_cloud.jpg")
+                if self._download_storage_file(spath, local_dest, expected_hash=ph.get("file_hash") or ""):
+                    conn.execute("UPDATE inspection_photos SET file_path = ? WHERE sync_uuid = ?", (local_dest, suuid))
+                    files_down += 1
+
+            for ins in inc_insps_list:
+                suuid = (ins.get("sync_uuid") or "").strip()
+                if not suuid:
+                    continue
+                i_spath = (ins.get("inspector_sig_storage_path") or "").strip()
+                if i_spath:
+                    dest_i = os.path.join(SIGNATURES_DIR, f"{suuid[:12]}_tecnico_cloud.png")
+                    if self._download_storage_file(i_spath, dest_i, expected_hash=ins.get("inspector_sig_hash") or ""):
+                        conn.execute("UPDATE inspections SET inspector_sig_path = ? WHERE sync_uuid = ?", (dest_i, suuid))
+                        files_down += 1
+                c_spath = (ins.get("client_sig_storage_path") or "").strip()
+                if c_spath:
+                    dest_c = os.path.join(SIGNATURES_DIR, f"{suuid[:12]}_cliente_cloud.png")
+                    if self._download_storage_file(c_spath, dest_c, expected_hash=ins.get("client_sig_hash") or ""):
+                        conn.execute("UPDATE inspections SET client_sig_path = ? WHERE sync_uuid = ?", (dest_c, suuid))
+                        files_down += 1
+
+        total_files = files_up + files_down
         self.db.record_sync_log(
             channel="CLOUD",
             direction="BIDIRECTIONAL",
@@ -999,11 +1176,11 @@ class SupabaseCloudSyncClient:
             peer_device_id="SUPABASE",
             records_pushed=pushed,
             records_pulled=merge_res["applied"],
-            files_transferred=files_up,
-            details=f"Nuvem sincronizada: {pushed} enviados, {merge_res['applied']} recebidos, {files_up} arquivos.",
+            files_transferred=total_files,
+            details=f"Nuvem Multi-Tenant sincronizada: {pushed} enviados, {merge_res['applied']} recebidos, {files_up} subidos, {files_down} baixados.",
         )
         return {
             "pushed": pushed,
             "pulled": merge_res["applied"],
-            "files_transferred": files_up,
+            "files_transferred": total_files,
         }

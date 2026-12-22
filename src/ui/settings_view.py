@@ -69,6 +69,7 @@ class SettingsView(ctk.CTkScrollableFrame):
             ("tech_responsible", "Responsável Técnico Padrão:"),
             ("tech_role", "Cargo / Formação:"),
             ("tech_registry", "Registro Profissional (CREA / MTE):"),
+            ("max_return_days", "Limite máximo de retorno p/ Não Conformidade (dias):"),
             ("logo_path", "Arquivo do Logotipo Oficial (PNG fundo transparente):"),
         ]
 

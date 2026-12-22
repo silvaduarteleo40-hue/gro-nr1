@@ -4,7 +4,7 @@ import os
 import platform
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterator, List, Optional
 
 from src.config import DB_PATH, LGPD_TERMS_VERSION
@@ -73,6 +73,16 @@ class Database:
                 conn.execute("ALTER TABLE scheduled_visits ADD COLUMN client_id INTEGER")
             if "visit_type" not in visit_cols:
                 conn.execute("ALTER TABLE scheduled_visits ADD COLUMN visit_type TEXT NOT NULL DEFAULT 'PROGRAMADA'")
+
+            cfg_cols = [r["name"] for r in conn.execute("PRAGMA table_info(company_config)").fetchall()]
+            if "max_return_days" not in cfg_cols:
+                conn.execute("ALTER TABLE company_config ADD COLUMN max_return_days INTEGER NOT NULL DEFAULT 30")
+
+            insp_cols_ret = [r["name"] for r in conn.execute("PRAGMA table_info(inspections)").fetchall()]
+            if "return_visit_date" not in insp_cols_ret:
+                conn.execute("ALTER TABLE inspections ADD COLUMN return_visit_date TEXT DEFAULT ''")
+            if "return_visit_id" not in insp_cols_ret:
+                conn.execute("ALTER TABLE inspections ADD COLUMN return_visit_id INTEGER")
 
             # Colunas de sincronização híbrida (Nuvem Supabase + Wi-Fi Local) em todas as tabelas sincronizáveis
             for tbl in SYNCABLE_TABLES:
@@ -155,6 +165,7 @@ class Database:
                     tech_role TEXT NOT NULL,
                     tech_registry TEXT DEFAULT '',
                     logo_path TEXT DEFAULT '',
+                    max_return_days INTEGER NOT NULL DEFAULT 30,
                     updated_at TEXT NOT NULL
                 );
 
@@ -263,6 +274,8 @@ class Database:
                     client_sig_doc TEXT DEFAULT '',
                     client_signed_at TEXT DEFAULT '',
                     pdf_path TEXT DEFAULT '',
+                    return_visit_date TEXT DEFAULT '',
+                    return_visit_id INTEGER,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (visit_id) REFERENCES scheduled_visits(id),
@@ -393,32 +406,37 @@ class Database:
             row = conn.execute("SELECT * FROM company_config WHERE id = 1").fetchone()
             return dict(row) if row else {}
 
-    def update_company_config(self, data: Dict[str, str], actor: Optional[Dict[str, Any]] = None) -> None:
+    def update_company_config(self, data: Dict[str, Any], actor: Optional[Dict[str, Any]] = None) -> None:
+        try:
+            max_days = max(1, int(str(data.get("max_return_days", "30")).strip() or "30"))
+        except ValueError:
+            max_days = 30
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE company_config
                 SET company_name = ?, cnpj = ?, address = ?, phone = ?, email = ?,
                     dpo_contact = ?, tech_responsible = ?, tech_role = ?,
-                    tech_registry = ?, logo_path = ?, updated_at = ?
+                    tech_registry = ?, logo_path = ?, max_return_days = ?, updated_at = ?
                 WHERE id = 1
                 """,
                 (
-                    data.get("company_name", "").strip(),
-                    data.get("cnpj", "").strip(),
-                    data.get("address", "").strip(),
-                    data.get("phone", "").strip(),
-                    data.get("email", "").strip(),
-                    data.get("dpo_contact", "").strip(),
-                    data.get("tech_responsible", "").strip(),
-                    data.get("tech_role", "").strip(),
-                    data.get("tech_registry", "").strip(),
-                    data.get("logo_path", "").strip(),
+                    str(data.get("company_name", "")).strip(),
+                    str(data.get("cnpj", "")).strip(),
+                    str(data.get("address", "")).strip(),
+                    str(data.get("phone", "")).strip(),
+                    str(data.get("email", "")).strip(),
+                    str(data.get("dpo_contact", "")).strip(),
+                    str(data.get("tech_responsible", "")).strip(),
+                    str(data.get("tech_role", "")).strip(),
+                    str(data.get("tech_registry", "")).strip(),
+                    str(data.get("logo_path", "")).strip(),
+                    max_days,
                     _now_iso(),
                 ),
             )
         if actor:
-            self.log_action(actor["id"], actor["username"], "CONFIG_EMPRESA", "Atualizou dados/identidade visual da empresa.")
+            self.log_action(actor["id"], actor["username"], "CONFIG_EMPRESA", f"Atualizou dados/identidade visual da empresa (limite retorno: {max_days} dias).")
 
     # ==================== USUÁRIOS E AUDITORIA ====================
     def has_any_admin(self) -> bool:
@@ -974,6 +992,76 @@ class Database:
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    def get_dashboard_stats(
+        self,
+        client_name: Optional[str] = None,
+        inspector_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Retorna métricas consolidadas para os gráficos do Dashboard (geral ou por empresa cliente)."""
+        clauses = []
+        params: List[Any] = []
+        if client_name and client_name != "Todas as Empresas":
+            clauses.append("i.client_name = ?")
+            params.append(client_name)
+        if inspector_id is not None:
+            clauses.append("i.inspector_id = ?")
+            params.append(inspector_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        status_counts = {"CONFORME": 0, "PARCIAL": 0, "NAO_CONFORME": 0, "NA": 0}
+        action_counts = {"PENDENTE": 0, "EM_ANDAMENTO": 0, "FINALIZADA": 0}
+
+        with self._connect() as conn:
+            insp_rows = conn.execute(f"SELECT i.id FROM inspections i {where_sql}", params).fetchall()
+            insp_ids = [r["id"] for r in insp_rows]
+
+            if insp_ids:
+                ph = ",".join("?" for _ in insp_ids)
+                ans_rows = conn.execute(
+                    f"""
+                    SELECT status, action_description, action_status
+                    FROM inspection_answers
+                    WHERE inspection_id IN ({ph})
+                    """,
+                    insp_ids,
+                ).fetchall()
+                for r in ans_rows:
+                    st = (r["status"] or "").strip()
+                    if st in status_counts:
+                        status_counts[st] += 1
+                    has_action = bool((r["action_description"] or "").strip()) or st in ("NAO_CONFORME", "PARCIAL")
+                    if has_action:
+                        ast = (r["action_status"] or "PENDENTE").strip()
+                        if ast in action_counts:
+                            action_counts[ast] += 1
+
+            # Lista de empresas disponíveis para o filtro
+            names_set = set()
+            for r in conn.execute("SELECT name FROM clients WHERE active = 1").fetchall():
+                if r["name"]:
+                    names_set.add(r["name"])
+            insp_where = "WHERE inspector_id = ?" if inspector_id is not None else ""
+            insp_params = (inspector_id,) if inspector_id is not None else ()
+            for r in conn.execute(f"SELECT DISTINCT client_name FROM inspections {insp_where}", insp_params).fetchall():
+                if r["client_name"]:
+                    names_set.add(r["client_name"])
+
+        applicable = status_counts["CONFORME"] + status_counts["PARCIAL"] + status_counts["NAO_CONFORME"]
+        compliance_pct = round((status_counts["CONFORME"] * 100.0 / applicable), 1) if applicable > 0 else 0.0
+        total_actions = sum(action_counts.values())
+        resolved_pct = round((action_counts["FINALIZADA"] * 100.0 / total_actions), 1) if total_actions > 0 else 0.0
+
+        return {
+            "inspections_count": len(insp_ids),
+            "status_counts": status_counts,
+            "applicable": applicable,
+            "compliance_pct": compliance_pct,
+            "action_counts": action_counts,
+            "total_actions": total_actions,
+            "resolved_pct": resolved_pct,
+            "client_options": ["Todas as Empresas"] + sorted(names_set),
+        }
+
     def get_inspection_answers_map(self, inspection_id: int) -> Dict[int, Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -1067,6 +1155,203 @@ class Database:
             f"Finalizou checklist da inspeção #{inspection_id} ('{row['client_name']}').",
         )
 
+    def update_answer_action_status(self, answer_id: int, new_status: str, actor: Dict[str, Any]) -> None:
+        if new_status not in ("PENDENTE", "EM_ANDAMENTO", "FINALIZADA"):
+            return
+        completed_at = datetime.now().strftime("%d/%m/%Y %H:%M") if new_status == "FINALIZADA" else ""
+        now_utc = _now_utc_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT inspection_id FROM inspection_answers WHERE id = ?", (answer_id,)).fetchone()
+            if not row:
+                return
+            conn.execute(
+                """
+                UPDATE inspection_answers
+                SET action_status = ?, action_completed_at = ?, updated_at = ?, sync_status = 'PENDING'
+                WHERE id = ?
+                """,
+                (new_status, completed_at, now_utc, answer_id),
+            )
+            conn.execute(
+                "UPDATE inspections SET updated_at = ?, sync_status = 'PENDING' WHERE id = ?",
+                (now_utc, row["inspection_id"]),
+            )
+        self.log_action(actor["id"], actor["username"], "ATUALIZAR_ACAO", f"Ação #{answer_id} alterada para {new_status}.")
+
+    def save_inspection_signatures(
+        self,
+        inspection_id: int,
+        inspector_sig_path: str,
+        inspector_sig_name: str,
+        inspector_sig_role: str,
+        inspector_sig_doc: str,
+        client_sig_path: str,
+        client_sig_name: str,
+        client_sig_role: str,
+        client_sig_doc: str,
+        actor: Dict[str, Any],
+    ) -> None:
+        now_br = datetime.now().strftime("%d/%m/%Y %H:%M")
+        now_utc = _now_utc_iso()
+        insp_hash = compute_file_sha256(inspector_sig_path) if inspector_sig_path and os.path.isfile(inspector_sig_path) else ""
+        cli_hash = compute_file_sha256(client_sig_path) if client_sig_path and os.path.isfile(client_sig_path) else ""
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE inspections
+                SET inspector_sig_path = ?, inspector_sig_name = ?, inspector_sig_role = ?,
+                    inspector_sig_doc = ?, inspector_signed_at = ?, inspector_sig_hash = ?,
+                    client_sig_path = ?, client_sig_name = ?, client_sig_role = ?,
+                    client_sig_doc = ?, client_signed_at = ?, client_sig_hash = ?,
+                    updated_at = ?, sync_status = 'PENDING'
+                WHERE id = ?
+                """,
+                (
+                    inspector_sig_path,
+                    inspector_sig_name.strip(),
+                    inspector_sig_role.strip(),
+                    inspector_sig_doc.strip(),
+                    now_br if inspector_sig_path else "",
+                    insp_hash,
+                    client_sig_path,
+                    client_sig_name.strip(),
+                    client_sig_role.strip(),
+                    client_sig_doc.strip(),
+                    now_br if client_sig_path else "",
+                    cli_hash,
+                    now_utc,
+                    inspection_id,
+                ),
+            )
+        self.log_action(
+            actor["id"],
+            actor["username"],
+            "ASSINAR_INSPECAO",
+            f"Registrou assinaturas de aceite na inspeção #{inspection_id} (Cliente: {client_sig_name.strip()}).",
+        )
+
+    def save_inspection_pdf_path(self, inspection_id: int, pdf_path: str, actor: Dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE inspections SET pdf_path = ?, updated_at = ? WHERE id = ?",
+                (pdf_path, _now_utc_iso(), inspection_id),
+            )
+        self.log_action(
+            actor["id"],
+            actor["username"],
+            "GERAR_PDF",
+            f"Gerou relatório PDF da inspeção #{inspection_id}: {os.path.basename(pdf_path)}.",
+        )
+
+    def schedule_or_update_return_visit(
+        self,
+        inspection_id: int,
+        return_date_iso: str,
+        actor: Dict[str, Any],
+    ) -> int:
+        """Agenda ou atualiza automaticamente a visita de retorno (EXTRAORDINARIA) no Calendário."""
+        r_date = (return_date_iso or "").strip()
+        if not r_date:
+            return 0
+        try:
+            dt_ret = datetime.strptime(r_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("Data de retorno inválida. Use DD/MM/AAAA.") from exc
+
+        cfg = self.get_company_config()
+        max_days = int(cfg.get("max_return_days") or 30)
+
+        with self._connect() as conn:
+            insp = conn.execute("SELECT * FROM inspections WHERE id = ?", (inspection_id,)).fetchone()
+            if not insp:
+                raise ValueError("Inspeção não encontrada.")
+
+            try:
+                dt_base = datetime.strptime((insp["visit_date"] or "").strip(), "%Y-%m-%d")
+            except ValueError:
+                dt_base = datetime.now()
+
+            dt_limit = dt_base + timedelta(days=max_days)
+            if dt_ret.date() < dt_base.date():
+                raise ValueError("A data de retorno não pode ser anterior à data da vistoria.")
+            if dt_ret.date() > dt_limit.date() and actor["role"] != "ADM":
+                raise ValueError(
+                    f"A data de retorno ultrapassa o limite técnico estipulado pelo ADM ({max_days} dias — até {dt_limit.strftime('%d/%m/%Y')})."
+                )
+
+            now_iso = _now_iso()
+            now_utc = _now_utc_iso()
+            dev_id = self._ensure_sync_state(conn)
+
+            # Tenta recuperar client_id e contato da visita original ou da tabela clients
+            client_id = None
+            contact_info = ""
+            if insp["visit_id"]:
+                orig_v = conn.execute("SELECT client_id, contact_info FROM scheduled_visits WHERE id = ?", (insp["visit_id"],)).fetchone()
+                if orig_v:
+                    client_id = orig_v["client_id"]
+                    contact_info = orig_v["contact_info"] or ""
+            if not client_id:
+                cl = conn.execute("SELECT id, contact_info FROM clients WHERE name = ? LIMIT 1", (insp["client_name"],)).fetchone()
+                if cl:
+                    client_id = cl["id"]
+                    contact_info = contact_info or (cl["contact_info"] or "")
+
+            ret_visit_id = insp["return_visit_id"]
+            if ret_visit_id:
+                conn.execute(
+                    """
+                    UPDATE scheduled_visits
+                    SET visit_date = ?, status = 'AGENDADA', updated_at = ?, sync_status = 'PENDING'
+                    WHERE id = ?
+                    """,
+                    (r_date, now_utc, ret_visit_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO scheduled_visits (
+                        client_id, client_name, client_cnpj, contact_name, contact_info,
+                        visit_date, visit_type, inspector_id, status, notes, created_by, created_at,
+                        sync_uuid, updated_at, sync_status, origin_device_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'EXTRAORDINARIA', ?, 'AGENDADA', ?, ?, ?, ?, ?, 'PENDING', ?)
+                    """,
+                    (
+                        client_id,
+                        insp["client_name"],
+                        insp["client_cnpj"] or "",
+                        insp["client_sig_name"] or insp["companion_name"] or "Responsável",
+                        contact_info or "Ver cadastro do cliente",
+                        r_date,
+                        insp["inspector_id"],
+                        f"Retorno NR-1 — Verificação de Não Conformidades (Inspeção #{inspection_id})",
+                        actor["id"],
+                        now_iso,
+                        _new_uuid(),
+                        now_utc,
+                        dev_id,
+                    ),
+                )
+                ret_visit_id = cur.lastrowid
+
+            conn.execute(
+                """
+                UPDATE inspections
+                SET return_visit_date = ?, return_visit_id = ?, updated_at = ?, sync_status = 'PENDING'
+                WHERE id = ?
+                """,
+                (r_date, ret_visit_id, now_utc, inspection_id),
+            )
+
+        self.log_action(
+            actor["id"],
+            actor["username"],
+            "AGENDAR_RETORNO_NR1",
+            f"Agendou retorno automático da inspeção #{inspection_id} ('{insp['client_name']}') para {r_date} (Visita #{ret_visit_id}).",
+        )
+        return ret_visit_id
+
     # ==================== EXPORTAÇÃO E EXCLUSÃO LGPD ====================
     def export_all_data_json(self, output_path: str, actor: Dict[str, Any]) -> None:
         """Exporta dados locais (sem expor hashes de senha) em JSON para atender Art. 18 LGPD."""
@@ -1113,6 +1398,7 @@ class Database:
         captured_at: str = "",
         sync_uuid: str = "",
         remote_url: str = "",
+        actor: Optional[Dict[str, Any]] = None,
     ) -> int:
         """Registra foto de evidência com hash SHA-256 e tamanho para integridade no sync."""
         file_hash = compute_file_sha256(file_path)
@@ -1148,7 +1434,44 @@ class Database:
                 "UPDATE inspections SET updated_at = ?, sync_status = 'PENDING' WHERE id = ?",
                 (now_utc, inspection_id),
             )
-            return photo_id
+        if actor:
+            self.log_action(
+                actor["id"],
+                actor["username"],
+                "ANEXAR_FOTO",
+                f"Adicionou foto #{photo_id} na inspeção #{inspection_id} (item ID {item_id}).",
+            )
+        return photo_id
+
+    def update_photo_caption(self, photo_id: int, caption: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE inspection_photos SET caption = ?, updated_at = ?, sync_status = 'PENDING' WHERE id = ?",
+                (caption.strip(), _now_utc_iso(), photo_id),
+            )
+
+    def delete_inspection_photo(self, photo_id: int, actor: Optional[Dict[str, Any]] = None) -> None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT inspection_id, file_path FROM inspection_photos WHERE id = ?", (photo_id,)).fetchone()
+            if not row:
+                return
+            conn.execute("DELETE FROM inspection_photos WHERE id = ?", (photo_id,))
+            conn.execute(
+                "UPDATE inspections SET updated_at = ?, sync_status = 'PENDING' WHERE id = ?",
+                (_now_utc_iso(), row["inspection_id"]),
+            )
+        if row["file_path"] and os.path.isfile(row["file_path"]):
+            try:
+                os.remove(row["file_path"])
+            except OSError:
+                pass
+        if actor:
+            self.log_action(
+                actor["id"],
+                actor["username"],
+                "REMOVER_FOTO",
+                f"Removeu foto #{photo_id} da inspeção #{row['inspection_id']}.",
+            )
 
     def list_inspection_photos(self, inspection_id: int, item_id: Optional[int] = None) -> List[Dict[str, Any]]:
         with self._connect() as conn:

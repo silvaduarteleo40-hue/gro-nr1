@@ -22,6 +22,8 @@ from src.sync_service import LocalWifiSyncServer
 from src.ui.calendar_view import CalendarView
 from src.ui.checklist_editor_view import ChecklistEditorView
 from src.ui.clients_view import ClientsView
+from src.ui.dashboard_view import DashboardView
+from src.ui.inspection_summary_view import InspectionSummaryView
 from src.ui.inspection_view import InspectionView
 from src.ui.lgpd_dialog import LgpdConsentDialog
 from src.ui.login_view import LoginView
@@ -42,7 +44,9 @@ class MainApp(ctk.CTk):
         self.nav_buttons: Dict[str, ctk.CTkButton] = {}
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        self.title(APP_TITLE)
+        cfg = self.db.get_company_config()
+        short_brand = (cfg.get("company_name") or APP_NAME).strip()
+        self.title(f"{short_brand} — {APP_TITLE}")
         self.geometry("1180x740")
         self.minsize(980, 640)
         self.configure(fg_color=COLOR_BG_MAIN)
@@ -54,7 +58,16 @@ class MainApp(ctk.CTk):
             except Exception:
                 pass
 
+        self.after(50, self._maximize_window)
         self.after(120, self._bootstrap)
+
+    def _maximize_window(self) -> None:
+        try:
+            self.state("zoomed")
+        except Exception:
+            sw = self.winfo_screenwidth()
+            sh = self.winfo_screenheight()
+            self.geometry(f"{sw}x{sh}+0+0")
 
     def _bootstrap(self) -> None:
         if not self.db.has_accepted_current_terms():
@@ -80,6 +93,7 @@ class MainApp(ctk.CTk):
     def _on_login_success(self, user: Dict[str, Any]) -> None:
         self.current_user = user
         self._build_shell()
+        self._maximize_window()
         self._navigate("dashboard")
 
     def _build_shell(self) -> None:
@@ -169,7 +183,8 @@ class MainApp(ctk.CTk):
             w.destroy()
 
         if key == "dashboard":
-            self.active_view = self._build_dashboard()
+            self.active_view = DashboardView(self.content_area, self.db, self.current_user)
+            self.active_view.pack(fill="both", expand=True)
         elif key == "clients":
             self.active_view = ClientsView(self.content_area, self.db, self.current_user)
             self.active_view.pack(fill="both", expand=True)
@@ -187,6 +202,19 @@ class MainApp(ctk.CTk):
                 self.db,
                 self.current_user,
                 initial_inspection_id=inspection_id,
+                on_open_summary=lambda iid: self._navigate("inspection_summary", inspection_id=iid),
+            )
+            self.active_view.pack(fill="both", expand=True)
+        elif key == "inspection_summary":
+            for k, btn in self.nav_buttons.items():
+                btn.configure(fg_color=COLOR_ACCENT if k == "inspections" else "transparent")
+            self.active_view = InspectionSummaryView(
+                self.content_area,
+                self.db,
+                self.current_user,
+                inspection_id=inspection_id,
+                on_back=lambda: self._navigate("inspections"),
+                on_edit_checklist=lambda iid: self._navigate("inspections", inspection_id=iid),
             )
             self.active_view.pack(fill="both", expand=True)
         elif key == "checklist":
@@ -245,21 +273,21 @@ class MainApp(ctk.CTk):
             ctk.CTkLabel(c, text=val, font=("Segoe UI", 28, "bold"), text_color=COLOR_PRIMARY).pack(anchor="w", padx=16)
             ctk.CTkLabel(c, text=sub, font=FONT_SMALL, text_color=COLOR_ACCENT).pack(anchor="w", padx=16, pady=(0, 10))
 
-        # Cartão de status do Marco 2
+        # Cartão de status do sistema
         info_card = ctk.CTkFrame(frame, fg_color=COLOR_BG_CARD, corner_radius=10)
         info_card.pack(fill="x", padx=24, pady=(0, 20))
 
-        ctk.CTkLabel(info_card, text="Marco 2 — Pronto para Teste com o Cliente", font=FONT_SECTION, text_color=COLOR_PRIMARY).pack(
+        ctk.CTkLabel(info_card, text="Sistema Completo — NR-1 (GRO / PGR) • White-Label", font=FONT_SECTION, text_color=COLOR_PRIMARY).pack(
             anchor="w", padx=20, pady=(16, 6)
         )
         ctk.CTkLabel(
             info_card,
             text=(
-                "✔ Cadastro de Empresas Clientes (exclusivo ADM) com CNPJ, endereço e contato.\n"
-                "✔ Calendário de Visitas Técnicas (Programadas e Extraordinárias) com bloqueio de data para o vistoriador.\n"
-                "✔ Checklist NR-1 Sequencial passo a passo com barra de progresso e controle de Ações (Pendente / Em Andamento / Finalizada).\n"
-                "✔ Recuperação de senha offline (Palavra de Recuperação ou Liberação rápida pelo ADM).\n\n"
-                "Próximos marcos: Marco 3 (Câmera + Fotos com carimbo automático), Marco 4 (Resumo + Assinatura Dupla) e Marco 5 (PDF + WhatsApp + Auditoria LGPD + EXE)."
+                "✔ Cadastro de Empresas Clientes (ADM) e Calendário de Visitas Programadas e Extraordinárias (com trava de data).\n"
+                "✔ Checklist NR-1 Sequencial (Portaria MTE nº 1.419/2024) com bloco psicossocial humanizado e proteção LGPD.\n"
+                "✔ Evidências Fotográficas (Câmera + Anexo do PC) com carimbo automático de data/hora/setor e hash SHA-256.\n"
+                "✔ Resumo Executivo, Plano de Ação (Pendentes e Ações Finalizadas) e Assinatura Dupla desenhada na tela.\n"
+                "✔ Relatório PDF Profissional White-Label + Compartilhamento via WhatsApp + Sincronização Híbrida (Wi-Fi / Supabase)."
             ),
             font=FONT_BODY,
             text_color=COLOR_TEXT,

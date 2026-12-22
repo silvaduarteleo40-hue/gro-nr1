@@ -2,34 +2,34 @@ from typing import Any, Dict, Optional
 
 from src.config import LGPD_TERMS_VERSION
 
-THIRD_PARTIES_AND_LICENSES_TEXT = f"""FORNECEDORES QUE RECEBEM DADOS, BIBLIOTECAS E LICENÇAS — FGS GRO NR-1
+THIRD_PARTIES_AND_LICENSES_TEXT = f"""FORNECEDORES QUE RECEBEM DADOS, BIBLIOTECAS E LICENÇAS — GRO NR-1
 Versão: {LGPD_TERMS_VERSION}
 
 1. EMPRESAS / SERVIÇOS DE TERCEIROS QUE PODEM RECEBER DADOS
-- Modo Offline e Wi-Fi Local (Opção A): NENHUMA empresa terceira recebe dados. Todo o tráfego ocorre exclusivamente no computador da FGS e na rede Wi-Fi interna do escritório com PIN temporário.
+- Modo Offline e Wi-Fi Local (Opção A): NENHUMA empresa terceira recebe dados. Todo o tráfego ocorre exclusivamente no computador da consultoria e na rede Wi-Fi interna do escritório com PIN temporário.
 - Modo Nuvem / Auto-Sync 4G (Opção C — opcional, ativado somente quando configurado):
-  • Supabase Inc. (PostgreSQL, Autenticação e Storage privado 'fgs-evidencias')
+  • Supabase Inc. (PostgreSQL, Autenticação e Storage privado)
     - Dados enviados: cadastros de clientes/visitas, inspeções NR-1, respostas, fotos de evidência (comprimidas + hash SHA-256) e assinaturas de aceite.
     - Finalidade: sincronização segura entre PC e APK Android e backup operacional em conta dedicada da empresa cliente, protegido por Row Level Security (RLS) e HTTPS/TLS.
     - Política de IA: os dados NÃO são usados para treinar modelos de Inteligência Artificial.
 - Cookies, Analytics e Rastreadores de Publicidade: NENHUM. O aplicativo não usa Google Analytics, Meta Pixel, anúncios ou telemetria oculta.
 
 2. BIBLIOTECAS OPEN-SOURCE E LICENÇAS (COMPATÍVEIS COM USO COMERCIAL)
-- Desktop (.exe): Python Standard Library (PSF License), CustomTkinter (MIT), Pillow (MIT-CMU/HPND), qrcode (BSD), PyInstaller (GPL com exceção para executáveis gerados).
+- Desktop (.exe): Python Standard Library (PSF License), CustomTkinter (MIT), Pillow (MIT-CMU/HPND), ReportLab (BSD), qrcode (BSD), PyInstaller (GPL com exceção para executáveis gerados).
 - Mobile (PWA / APK): React (MIT), React DOM (MIT), Vite (MIT), Capacitor Core/Android (MIT).
 """
 
 
 def build_terms_and_privacy_text(company_cfg: Optional[Dict[str, Any]] = None) -> str:
     cfg = company_cfg or {}
-    company_name = (cfg.get("company_name") or "").strip() or "FGS ENGENHARIA DE SEGURANÇA E MEDICINA OCUPACIONAL"
-    cnpj = (cfg.get("cnpj") or "").strip() or "31.421.427/0001-97"
-    address = (cfg.get("address") or "").strip() or "RUA AMÉRICA, 144 — CENTRO — ARARAS-SP"
-    phone = (cfg.get("phone") or "").strip() or "(19) 3544-6122"
+    company_name = (cfg.get("company_name") or "").strip() or "[PREENCHER RAZÃO SOCIAL NAS CONFIGURAÇÕES]"
+    cnpj = (cfg.get("cnpj") or "").strip() or "[PREENCHER CNPJ NAS CONFIGURAÇÕES]"
+    address = (cfg.get("address") or "").strip() or "[PREENCHER ENDEREÇO NAS CONFIGURAÇÕES]"
+    phone = (cfg.get("phone") or "").strip() or "[PREENCHER TELEFONE NAS CONFIGURAÇÕES]"
     email = (cfg.get("email") or "").strip() or "[PREENCHER E-MAIL INSTITUCIONAL NAS CONFIGURAÇÕES]"
     dpo = (cfg.get("dpo_contact") or "").strip() or "[PREENCHER CONTATO DO ENCARREGADO DE DADOS (DPO) NAS CONFIGURAÇÕES]"
 
-    return f"""TERMO DE USO E POLÍTICA DE PRIVACIDADE — FGS GRO NR-1
+    return f"""TERMO DE USO E POLÍTICA DE PRIVACIDADE — GRO NR-1 ({company_name})
 Versão: {LGPD_TERMS_VERSION}
 
 1. IDENTIFICAÇÃO DA EMPRESA CONTROLADORA

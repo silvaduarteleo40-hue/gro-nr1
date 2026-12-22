@@ -242,20 +242,29 @@ export async function syncViaSupabaseCloud({ cloudUrl, anonKey, accessToken, aut
 
   const base = cloudUrl.trim().replace(/\/+$/, "");
   const key = anonKey.trim();
+
+  // Descobre tenant_id e sync_uuid do usuario autenticado (Multi-Tenant)
+  const profs = await supabaseJson(base, key, accessToken, "/rest/v1/profiles?select=tenant_id,sync_uuid&limit=1");
+  const tenantId = Array.isArray(profs) && profs[0]?.tenant_id ? profs[0].tenant_id : "";
+  const profileSyncUuid = Array.isArray(profs) && profs[0]?.sync_uuid ? profs[0].sync_uuid : null;
+  if (!tenantId) {
+    throw new Error("Usuario sem perfil/tenant ativo em public.profiles (ou consultoria suspensa).");
+  }
+
   const { pendingVisits, pendingInspections, pendingAnswers, pendingMediaBlobs } = await buildPendingPayload();
 
   let pushedRecords = 0;
   let verifiedFiles = 0;
   const now = nowUtcIso();
 
-  // 1. Upload de midias primeiro para Storage privado (fgs-evidencias)
+  // 1. Upload de midias primeiro para Storage privado multi-tenant (gro-evidencias/{tenant_id}/...)
   const uploadedPhotoRows = [];
   for (const media of pendingMediaBlobs) {
     const folder = media.file_type === "photo" ? "fotos" : "assinaturas";
     const ext = media.file_type === "photo" ? "jpg" : "png";
-    const storagePath = `${folder}/${media.inspection_sync_uuid}/${media.sync_uuid}.${ext}`;
+    const storagePath = `${tenantId}/${folder}/${media.inspection_sync_uuid}/${media.sync_uuid}.${ext}`;
 
-    const upRes = await fetch(`${base}/storage/v1/object/fgs-evidencias/${storagePath}`, {
+    const upRes = await fetch(`${base}/storage/v1/object/gro-evidencias/${storagePath}`, {
       method: "POST",
       headers: {
         apikey: key,
@@ -281,6 +290,7 @@ export async function syncViaSupabaseCloud({ cloudUrl, anonKey, accessToken, aut
     if (media.file_type === "photo") {
       uploadedPhotoRows.push({
         sync_uuid: media.sync_uuid,
+        tenant_id: tenantId,
         inspection_sync_uuid: media.inspection_sync_uuid,
         item_sync_uuid: media.item_sync_uuid,
         storage_path: storagePath,
@@ -295,7 +305,7 @@ export async function syncViaSupabaseCloud({ cloudUrl, anonKey, accessToken, aut
     }
   }
 
-  // 2. Push de visitas, inspecoes, respostas e metadados de fotos via PostgREST upsert
+  // 2. Push de visitas, inspecoes, respostas e metadados de fotos via PostgREST upsert (com tenant_id)
   const upsertHeader = { Prefer: "resolution=merge-duplicates,return=minimal" };
 
   if (pendingVisits.length) {
@@ -304,12 +314,14 @@ export async function syncViaSupabaseCloud({ cloudUrl, anonKey, accessToken, aut
       extraHeaders: upsertHeader,
       body: pendingVisits.map((v) => ({
         sync_uuid: v.sync_uuid,
+        tenant_id: tenantId,
         client_name: v.client_name,
         client_cnpj: v.client_cnpj || "",
         contact_name: v.contact_name || "",
         contact_info: v.contact_info || "",
         visit_date: v.visit_date,
         visit_type: v.visit_type || "PROGRAMADA",
+        inspector_sync_uuid: v.inspector_sync_uuid || profileSyncUuid,
         status: v.status,
         notes: v.notes || "",
         updated_at: v.updated_at || now,
@@ -327,6 +339,7 @@ export async function syncViaSupabaseCloud({ cloudUrl, anonKey, accessToken, aut
       extraHeaders: upsertHeader,
       body: pendingInspections.map((i) => ({
         sync_uuid: i.sync_uuid,
+        tenant_id: tenantId,
         visit_sync_uuid: i.visit_sync_uuid || null,
         client_name: i.client_name,
         client_cnpj: i.client_cnpj || "",
@@ -335,6 +348,7 @@ export async function syncViaSupabaseCloud({ cloudUrl, anonKey, accessToken, aut
         visit_date: i.visit_date,
         date_locked: Boolean(i.date_locked),
         scope_notes: i.scope_notes || "",
+        inspector_sync_uuid: i.inspector_sync_uuid || profileSyncUuid,
         inspector_username: i.inspector_username || "",
         status: i.status,
         inspector_sig_name: i.inspector_sig_name || "",
@@ -363,6 +377,7 @@ export async function syncViaSupabaseCloud({ cloudUrl, anonKey, accessToken, aut
       extraHeaders: upsertHeader,
       body: pendingAnswers.map((a) => ({
         sync_uuid: a.sync_uuid,
+        tenant_id: tenantId,
         inspection_sync_uuid: a.inspection_sync_uuid,
         item_sync_uuid: a.item_sync_uuid,
         status: a.status,
