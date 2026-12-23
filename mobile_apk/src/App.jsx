@@ -14,6 +14,7 @@ import {
   putRecord,
   wipeAllOperationalMobileData,
 } from "./lib/storage";
+import { DEFAULT_ANON_KEY, DEFAULT_CLOUD_URL } from "./lib/cloudConfig";
 import { signInSupabase, syncViaLocalWifi, syncViaSupabaseCloud } from "./lib/syncEngine";
 
 const STATUS_LIST = [
@@ -68,8 +69,9 @@ export default function App() {
   const [inspectorUsername, setInspectorUsername] = useState("");
 
   // Configuracao Opcao C (Supabase Auto-Sync 4G) — token mantido apenas em memoria!
-  const [cloudUrl, setCloudUrl] = useState("");
-  const [anonKey, setAnonKey] = useState("");
+  const [cloudUrl, setCloudUrl] = useState(DEFAULT_CLOUD_URL);
+  const [anonKey, setAnonKey] = useState(DEFAULT_ANON_KEY);
+  const [showCloudAdvanced, setShowCloudAdvanced] = useState(false);
   const [cloudEmail, setCloudEmail] = useState("");
   const [cloudPass, setCloudPass] = useState("");
   const [cloudToken, setCloudToken] = useState("");
@@ -135,7 +137,32 @@ export default function App() {
       }
 
       setInspectorUsername(await kvGet("inspector_username", ""));
-      setCloudUrl(await kvGet("cloud_url", ""));
+
+      // Leitura automatica do QR Code Nuvem gerado pelo PC: https://.../#sb_url=...&sb_key=...
+      const rawHash = (window.location.hash || "").replace(/^#/, "");
+      const hashParams = new URLSearchParams(rawHash);
+      const qSbUrl = (hashParams.get("sb_url") || params.get("sb_url") || "").trim();
+      const qSbKey = (hashParams.get("sb_key") || params.get("sb_key") || "").trim();
+
+      if (qSbUrl && qSbKey) {
+        setCloudUrl(qSbUrl);
+        setAnonKey(qSbKey);
+        await kvSet("cloud_url", qSbUrl);
+        await kvSet("cloud_anon_key", qSbKey);
+        setTab("sync");
+        setBanner({
+          type: "info",
+          text: "Banco do PC vinculado automaticamente! Informe seu e-mail e senha para entrar e baixar as visitas.",
+        });
+        // Limpa parametros da barra de endereco
+        window.history.replaceState({}, "", window.location.pathname);
+      } else {
+        const savedCloudUrl = await kvGet("cloud_url", "");
+        const savedAnonKey = await kvGet("cloud_anon_key", "");
+        setCloudUrl(savedCloudUrl || DEFAULT_CLOUD_URL);
+        setAnonKey(savedAnonKey || DEFAULT_ANON_KEY);
+      }
+
       setCompanyCfg(await kvGet("company", {}));
       setLgpdConsent(await kvGet("lgpd_consent", null));
       setLgpdReady(true);
@@ -514,9 +541,10 @@ export default function App() {
 
   async function handleCloudLoginAndSync() {
     setBusy(true);
-    setBanner({ type: "info", text: "Conectando à conta Supabase da FGS..." });
+    setBanner({ type: "info", text: "Conectando à conta Supabase..." });
     try {
       await kvSet("cloud_url", cloudUrl.trim());
+      await kvSet("cloud_anon_key", anonKey.trim());
       let token = cloudToken;
       if (!token) {
         const auth = await signInSupabase({ cloudUrl, anonKey, email: cloudEmail, password: cloudPass });
@@ -1014,27 +1042,57 @@ export default function App() {
             </div>
 
             <div className="card">
-              <h3>Opção C — Nuvem Supabase (Auto-Sync 4G)</h3>
+              <h3>Sincronização em Nuvem (Supabase / 4G)</h3>
               <p className="muted">
-                Quando conectado, envia automaticamente assim que detectar sinal 4G/Wi-Fi e limpa as fotos confirmadas.
+                {cloudUrl && anonKey
+                  ? "Servidor vinculado. Entre com seu e-mail e senha para baixar as visitas e sincronizar automaticamente."
+                  : "Escaneie o QR Code gerado pelo PC ou informe abaixo os dados do projeto Supabase."}
               </p>
-              <div className="field">
-                <label>URL do Projeto Supabase</label>
-                <input
-                  value={cloudUrl}
-                  placeholder="https://SEU-PROJETO.supabase.co"
-                  onChange={(e) => setCloudUrl(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label>Chave Pública (anon key)</label>
-                <input
-                  type="password"
-                  value={anonKey}
-                  placeholder="Chave anon pública do projeto"
-                  onChange={(e) => setAnonKey(e.target.value)}
-                />
-              </div>
+              {cloudUrl && anonKey && !showCloudAdvanced ? (
+                <div style={{ marginBottom: 10 }}>
+                  <span className="muted" style={{ display: "block", marginBottom: 6 }}>
+                    Banco conectado: <strong>{cloudUrl.replace(/^https?:\/\//, "")}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: "0.8rem", padding: "6px 10px" }}
+                    onClick={() => setShowCloudAdvanced(true)}
+                  >
+                    Alterar servidor Supabase (avançado)
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="field">
+                    <label>URL do Projeto Supabase</label>
+                    <input
+                      value={cloudUrl}
+                      placeholder="https://SEU-PROJETO.supabase.co"
+                      onChange={(e) => setCloudUrl(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Chave Pública (anon key)</label>
+                    <input
+                      type="password"
+                      value={anonKey}
+                      placeholder="Chave anon pública do projeto"
+                      onChange={(e) => setAnonKey(e.target.value)}
+                    />
+                  </div>
+                  {cloudUrl && anonKey && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ fontSize: "0.8rem", padding: "6px 10px", marginBottom: 10 }}
+                      onClick={() => setShowCloudAdvanced(false)}
+                    >
+                      Ocultar configuração avançada
+                    </button>
+                  )}
+                </>
+              )}
               {!cloudToken && (
                 <div className="row">
                   <div className="field">

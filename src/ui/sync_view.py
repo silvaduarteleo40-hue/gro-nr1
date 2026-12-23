@@ -1,8 +1,11 @@
 import json
 import threading
+from urllib.parse import urlencode
 import customtkinter as ctk
 from tkinter import messagebox
 from typing import Any, Dict, Optional
+
+DEFAULT_PWA_URL = "https://silvaduarteleo40-hue.github.io/gro-nr1/"
 
 from src.config import (
     COLOR_ACCENT,
@@ -38,6 +41,7 @@ class SyncView(ctk.CTkScrollableFrame):
         self.current_user = current_user
         self.wifi_server = wifi_server
         self._qr_image_ref = None
+        self._pwa_qr_image_ref = None
         self._build_ui()
 
     def _clear(self) -> None:
@@ -281,8 +285,11 @@ class SyncView(ctk.CTkScrollableFrame):
         )
         self.cloud_status_label.pack(anchor="w", padx=20, pady=(0, 8))
 
+        cloud_btn_row = ctk.CTkFrame(cloud_card, fg_color="transparent")
+        cloud_btn_row.pack(anchor="w", padx=20, pady=(0, 16))
+
         self.cloud_sync_btn = ctk.CTkButton(
-            cloud_card,
+            cloud_btn_row,
             text="Sincronizar com Supabase Agora",
             font=FONT_BUTTON,
             fg_color=COLOR_ACCENT,
@@ -290,7 +297,17 @@ class SyncView(ctk.CTkScrollableFrame):
             height=38,
             command=self._run_cloud_sync,
         )
-        self.cloud_sync_btn.pack(anchor="w", padx=20, pady=(0, 16))
+        self.cloud_sync_btn.pack(side="left", padx=(0, 10))
+
+        ctk.CTkButton(
+            cloud_btn_row,
+            text="Gerar QR Code para Celular (PWA)",
+            font=FONT_BUTTON,
+            fg_color=COLOR_PRIMARY,
+            hover_color=COLOR_PRIMARY_HOVER,
+            height=38,
+            command=self._show_pwa_cloud_qr,
+        ).pack(side="left")
 
         # ==================== CARTAO 4: HISTORICO DE SINCRONIZACOES ====================
         logs_card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
@@ -366,6 +383,89 @@ class SyncView(ctk.CTkScrollableFrame):
             return
         self.db.update_cloud_config(url, actor=self.current_user)
         messagebox.showinfo("Salvo", "URL pública do Supabase salva com sucesso.")
+
+    def _show_pwa_cloud_qr(self) -> None:
+        url = self.cloud_url_entry.get().strip()
+        anon = self.anon_key_entry.get().strip()
+        if not url.startswith("https://") or not anon:
+            messagebox.showwarning(
+                "Dados incompletos",
+                "Preencha a URL do Supabase (https://...) e a Chave Pública (anon key) antes de gerar o QR Code do celular.",
+            )
+            return
+
+        self.db.update_cloud_config(url, actor=self.current_user)
+        pwa_link = f"{DEFAULT_PWA_URL}#{urlencode({'sb_url': url, 'sb_key': anon})}"
+
+        win = ctk.CTkToplevel(self)
+        win.title("QR Code — Vincular Celular (PWA)")
+        win.geometry("460x500")
+        win.transient(self.winfo_toplevel())
+        win.grab_set()
+
+        ctk.CTkLabel(
+            win,
+            text="Vincular Celular ao Banco do PC (PWA)",
+            font=FONT_SECTION,
+            text_color=COLOR_PRIMARY,
+        ).pack(pady=(16, 6))
+
+        ctk.CTkLabel(
+            win,
+            text=(
+                "1. Aponte a câmera do celular (Android ou iPhone) para o QR Code.\n"
+                "2. Toque em 'Adicionar à tela inicial' para instalar o app offline.\n"
+                "3. Entre apenas com o e-mail e senha do vistoriador."
+            ),
+            font=FONT_SMALL,
+            text_color=COLOR_TEXT_MUTED,
+            justify="left",
+        ).pack(padx=20, pady=(0, 10))
+
+        qr_box = ctk.CTkFrame(win, fg_color="#FFFFFF", corner_radius=10)
+        qr_box.pack(pady=6)
+
+        try:
+            import qrcode
+
+            qr = qrcode.QRCode(
+                version=None,
+                error_correction=qrcode.constants.ERROR_CORRECT_L,
+                box_size=6,
+                border=2,
+            )
+            qr.add_data(pwa_link)
+            qr.make(fit=True)
+            qr_img = qr.make_image(fill_color="#1B365D", back_color="#FFFFFF").convert("RGB").resize((240, 240))
+            ctk_img = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(240, 240))
+            self._pwa_qr_image_ref = ctk_img
+            ctk.CTkLabel(qr_box, text="", image=ctk_img).pack(padx=12, pady=12)
+        except Exception as exc:
+            ctk.CTkLabel(qr_box, text=f"Não foi possível renderizar o QR Code:\n{exc}", font=FONT_SMALL).pack(
+                padx=16, pady=16
+            )
+
+        def _copy_link() -> None:
+            win.clipboard_clear()
+            win.clipboard_append(pwa_link)
+            messagebox.showinfo("Copiado", "Link de vinculação do PWA copiado para a área de transferência.", parent=win)
+
+        ctk.CTkButton(
+            win,
+            text="Copiar Link para Enviar por WhatsApp",
+            font=FONT_SMALL,
+            fg_color=COLOR_ACCENT,
+            hover_color=COLOR_ACCENT_HOVER,
+            command=_copy_link,
+        ).pack(pady=(12, 6))
+
+        ctk.CTkButton(
+            win,
+            text="Fechar",
+            font=FONT_SMALL,
+            fg_color=COLOR_TEXT_MUTED,
+            command=win.destroy,
+        ).pack(pady=(0, 12))
 
     def _run_cloud_sync(self) -> None:
         url = self.cloud_url_entry.get().strip()
