@@ -1,10 +1,25 @@
 {
-  "name": "FGS GRO NR-1 — Campo",
-  "short_name": "FGS NR-1",
-  "description": "Coletor enxuto e offline de vistorias NR-1 / GRO com sincronizacao hibrida.",
-  "start_url": "/",
+  "name": "GRO NR-1 — Campo",
+  "short_name": "GRO NR-1",
+  "description": "Coletor enxuto e offline de vistorias NR-1 / GRO com sincronizacao em nuvem.",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#F4F6F9",
   "theme_color": "#1B365D",
-  "lang": "pt-BR"
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
 }
