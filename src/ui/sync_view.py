@@ -5,8 +5,6 @@ import customtkinter as ctk
 from tkinter import messagebox
 from typing import Any, Dict, Optional
 
-DEFAULT_PWA_URL = "https://silvaduarteleo40-hue.github.io/gro-nr1/"
-
 from src.config import (
     COLOR_ACCENT,
     COLOR_ACCENT_HOVER,
@@ -20,9 +18,12 @@ from src.config import (
     COLOR_TEXT,
     COLOR_TEXT_MUTED,
     COLOR_WARNING,
+    DEFAULT_PWA_URL,
+    DEFAULT_SUPABASE_ANON_KEY,
+    DEFAULT_SUPABASE_URL,
 )
 from src.database import Database
-from src.sync_service import LocalWifiSyncServer, SupabaseCloudSyncClient
+from src.sync_service import CloudAutoSyncManager, LocalWifiSyncServer, SupabaseCloudSyncClient
 from src.ui.theme import FONT_BODY, FONT_BUTTON, FONT_SECTION, FONT_SMALL, FONT_TITLE
 
 
@@ -35,11 +36,13 @@ class SyncView(ctk.CTkScrollableFrame):
         db: Database,
         current_user: Dict[str, Any],
         wifi_server: LocalWifiSyncServer,
+        cloud_sync_manager: Optional[CloudAutoSyncManager] = None,
     ):
         super().__init__(master, fg_color=COLOR_BG_MAIN)
         self.db = db
         self.current_user = current_user
         self.wifi_server = wifi_server
+        self.cloud_sync_manager = cloud_sync_manager
         self._qr_image_ref = None
         self._pwa_qr_image_ref = None
         self._build_ui()
@@ -246,7 +249,8 @@ class SyncView(ctk.CTkScrollableFrame):
             row=0, column=0, sticky="w", pady=4
         )
         self.cloud_url_entry = ctk.CTkEntry(form, width=480, placeholder_text="https://SEU-PROJETO.supabase.co")
-        self.cloud_url_entry.insert(0, state.get("cloud_url", ""))
+        default_url = (state.get("cloud_url") or DEFAULT_SUPABASE_URL).strip()
+        self.cloud_url_entry.insert(0, default_url)
         self.cloud_url_entry.grid(row=0, column=1, sticky="w", padx=(10, 8), pady=4)
 
         ctk.CTkButton(
@@ -262,13 +266,20 @@ class SyncView(ctk.CTkScrollableFrame):
         ctk.CTkLabel(form, text="Chave Pública (anon key):", font=FONT_SMALL, text_color=COLOR_TEXT).grid(
             row=1, column=0, sticky="w", pady=4
         )
-        self.anon_key_entry = ctk.CTkEntry(form, width=480, show="*", placeholder_text="eyJ... (chave anon pública)")
+        self.anon_key_entry = ctk.CTkEntry(form, width=480, show="*", placeholder_text="sb_publishable_... / eyJ...")
+        default_anon = (
+            (self.cloud_sync_manager.anon_key if self.cloud_sync_manager else "") or DEFAULT_SUPABASE_ANON_KEY
+        ).strip()
+        if default_anon:
+            self.anon_key_entry.insert(0, default_anon)
         self.anon_key_entry.grid(row=1, column=1, sticky="w", padx=(10, 8), pady=4)
 
         ctk.CTkLabel(form, text="E-mail (Auth Supabase):", font=FONT_SMALL, text_color=COLOR_TEXT).grid(
             row=2, column=0, sticky="w", pady=4
         )
-        self.cloud_email_entry = ctk.CTkEntry(form, width=480, placeholder_text="usuario@fgsengenharia.com.br")
+        self.cloud_email_entry = ctk.CTkEntry(form, width=480, placeholder_text="usuario@empresa.com.br")
+        if self.cloud_sync_manager and self.cloud_sync_manager.email:
+            self.cloud_email_entry.insert(0, self.cloud_sync_manager.email)
         self.cloud_email_entry.grid(row=2, column=1, sticky="w", padx=(10, 8), pady=4)
 
         ctk.CTkLabel(form, text="Senha (Auth Supabase):", font=FONT_SMALL, text_color=COLOR_TEXT).grid(
@@ -277,11 +288,36 @@ class SyncView(ctk.CTkScrollableFrame):
         self.cloud_pass_entry = ctk.CTkEntry(form, width=480, show="*", placeholder_text="Senha da conta na nuvem")
         self.cloud_pass_entry.grid(row=3, column=1, sticky="w", padx=(10, 8), pady=4)
 
+        self.auto_sync_var = ctk.BooleanVar(
+            value=(self.cloud_sync_manager.auto_enabled if self.cloud_sync_manager and self.cloud_sync_manager.last_sync_at else True)
+        )
+        ctk.CTkCheckBox(
+            cloud_card,
+            text="Manter Auto-Sync automático em segundo plano (a cada 60 segundos)",
+            variable=self.auto_sync_var,
+            font=FONT_SMALL,
+            text_color=COLOR_TEXT,
+        ).pack(anchor="w", padx=20, pady=(0, 8))
+
+        if self.cloud_sync_manager and self.cloud_sync_manager.is_running:
+            status_txt = (
+                f"Auto-Sync ATIVO (60s) • Último às {self.cloud_sync_manager.last_sync_at} — "
+                f"{self.cloud_sync_manager.last_summary}"
+            )
+            if self.cloud_sync_manager.last_error:
+                status_txt += f" | Aviso: {self.cloud_sync_manager.last_error[:90]}"
+            status_color = COLOR_ACCENT if not self.cloud_sync_manager.last_error else COLOR_WARNING
+        else:
+            status_txt = "URL e chave pública pré-configuradas. Informe seu e-mail e senha para conectar e ativar o Auto-Sync."
+            status_color = COLOR_INFO
+
         self.cloud_status_label = ctk.CTkLabel(
             cloud_card,
-            text="Aguardando configuração da conta Supabase do cliente (esquema pronto em supabase/schema.sql).",
+            text=status_txt,
             font=FONT_SMALL,
-            text_color=COLOR_INFO,
+            text_color=status_color,
+            wraplength=820,
+            justify="left",
         )
         self.cloud_status_label.pack(anchor="w", padx=20, pady=(0, 8))
 
@@ -307,7 +343,18 @@ class SyncView(ctk.CTkScrollableFrame):
             hover_color=COLOR_PRIMARY_HOVER,
             height=38,
             command=self._show_pwa_cloud_qr,
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 10))
+
+        if self.cloud_sync_manager and self.cloud_sync_manager.is_running:
+            ctk.CTkButton(
+                cloud_btn_row,
+                text="Pausar Auto-Sync",
+                font=FONT_SMALL,
+                fg_color=COLOR_DANGER,
+                hover_color=COLOR_DANGER_HOVER,
+                height=38,
+                command=self._pause_cloud_auto,
+            ).pack(side="left")
 
         # ==================== CARTAO 4: HISTORICO DE SINCRONIZACOES ====================
         logs_card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
@@ -467,11 +514,17 @@ class SyncView(ctk.CTkScrollableFrame):
             command=win.destroy,
         ).pack(pady=(0, 12))
 
+    def _pause_cloud_auto(self) -> None:
+        if self.cloud_sync_manager:
+            self.cloud_sync_manager.pause_auto()
+        self._build_ui()
+
     def _run_cloud_sync(self) -> None:
         url = self.cloud_url_entry.get().strip()
         anon = self.anon_key_entry.get().strip()
         email = self.cloud_email_entry.get().strip()
         password = self.cloud_pass_entry.get()
+        enable_auto = bool(self.auto_sync_var.get())
 
         if not url.startswith("https://") or not anon or not email or not password:
             messagebox.showwarning(
@@ -486,11 +539,17 @@ class SyncView(ctk.CTkScrollableFrame):
 
         def worker() -> None:
             try:
-                client = SupabaseCloudSyncClient(self.db, url, anon)
-                client.sign_in(email, password)
-                res = client.sync_now()
+                if self.cloud_sync_manager is not None:
+                    res = self.cloud_sync_manager.connect_and_sync(
+                        url, anon, email, password, enable_auto=enable_auto
+                    )
+                else:
+                    client = SupabaseCloudSyncClient(self.db, url, anon)
+                    client.sign_in(email, password)
+                    res = client.sync_now()
+                suffix = " (Auto-Sync 60s ativado)" if enable_auto else ""
                 msg = (
-                    f"Sincronização concluída! Enviados: {res['pushed']} | "
+                    f"Sincronização concluída{suffix}! Enviados: {res['pushed']} | "
                     f"Recebidos: {res['pulled']} | Arquivos: {res['files_transferred']}"
                 )
                 self.after(0, lambda: self._on_cloud_done(True, msg))

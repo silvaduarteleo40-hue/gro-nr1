@@ -3,8 +3,13 @@ import sys
 
 APP_NAME = "GRO NR-1"
 APP_TITLE = "GRO NR-1 — Gerenciamento de Riscos Ocupacionais"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 LGPD_TERMS_VERSION = "2.0 (18/12/2026)"
+
+# Configuracao padrao Nuvem / PWA (Modelo B SaaS Multi-Tenant)
+DEFAULT_PWA_URL = "https://silvaduarteleo40-hue.github.io/gro-nr1/"
+DEFAULT_SUPABASE_URL = "https://thgbxyrpkajtcmrabluc.supabase.co"
+DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_C4X5g-iUrKsBUPdsDkZt0g_V-0EzUlh"
 
 # Paleta 60% / 30% / 10%
 COLOR_BG_MAIN = "#F4F6F9"       # 60% - Fundo principal claro (leitura em campo/tablet)

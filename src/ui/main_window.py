@@ -18,7 +18,7 @@ from src.config import (
     COLOR_TEXT_MUTED,
 )
 from src.database import Database
-from src.sync_service import LocalWifiSyncServer
+from src.sync_service import CloudAutoSyncManager, LocalWifiSyncServer
 from src.ui.calendar_view import CalendarView
 from src.ui.checklist_editor_view import ChecklistEditorView
 from src.ui.clients_view import ClientsView
@@ -39,6 +39,7 @@ class MainApp(ctk.CTk):
         apply_theme()
         self.db = Database()
         self.wifi_sync_server = LocalWifiSyncServer(self.db)
+        self.cloud_sync_manager = CloudAutoSyncManager(self.db, interval_seconds=60)
         self.current_user: Optional[Dict[str, Any]] = None
         self.active_view = None
         self.nav_buttons: Dict[str, ctk.CTkButton] = {}
@@ -221,7 +222,13 @@ class MainApp(ctk.CTk):
             self.active_view = ChecklistEditorView(self.content_area, self.db, self.current_user)
             self.active_view.pack(fill="both", expand=True)
         elif key == "sync":
-            self.active_view = SyncView(self.content_area, self.db, self.current_user, self.wifi_sync_server)
+            self.active_view = SyncView(
+                self.content_area,
+                self.db,
+                self.current_user,
+                self.wifi_sync_server,
+                self.cloud_sync_manager,
+            )
             self.active_view.pack(fill="both", expand=True)
         elif key == "users":
             if self.current_user["role"] != "ADM":
@@ -322,10 +329,12 @@ class MainApp(ctk.CTk):
 
     def _logout(self) -> None:
         self.wifi_sync_server.stop()
+        self.cloud_sync_manager.stop()
         if self.current_user:
             self.db.log_action(self.current_user["id"], self.current_user["username"], "LOGOUT", "Encerrou a sessão.")
         self._show_login()
 
     def _on_close(self) -> None:
         self.wifi_sync_server.stop()
+        self.cloud_sync_manager.stop()
         self.destroy()

@@ -1270,3 +1270,105 @@ class SupabaseCloudSyncClient:
             "pulled": merge_res["applied"],
             "files_transferred": total_files,
         }
+
+
+class CloudAutoSyncManager:
+    """Gerencia a sessao Supabase e o Auto-Sync em segundo plano no Desktop (padrao: 60s)."""
+
+    def __init__(self, db: Database, interval_seconds: int = 60):
+        self.db = db
+        self.interval_seconds = max(15, int(interval_seconds))
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._client: Optional[SupabaseCloudSyncClient] = None
+        self.cloud_url: str = ""
+        self.anon_key: str = ""
+        self.email: str = ""
+        self._password: str = ""
+        self.auto_enabled: bool = False
+        self.last_sync_at: str = ""
+        self.last_summary: str = ""
+        self.last_error: str = ""
+
+    @property
+    def is_running(self) -> bool:
+        return self.auto_enabled and self._thread is not None and self._thread.is_alive()
+
+    def connect_and_sync(
+        self,
+        cloud_url: str,
+        anon_key: str,
+        email: str,
+        password: str,
+        enable_auto: bool = True,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            client = SupabaseCloudSyncClient(self.db, cloud_url, anon_key)
+            client.sign_in(email, password)
+            res = client.sync_now()
+            self._client = client
+            self.cloud_url = cloud_url.strip()
+            self.anon_key = anon_key.strip()
+            self.email = email.strip()
+            self._password = password if enable_auto else ""
+            self.auto_enabled = bool(enable_auto)
+            self.last_sync_at = datetime.now().strftime("%H:%M:%S")
+            self.last_summary = (
+                f"Enviados: {res['pushed']} | Recebidos: {res['pulled']} | Arquivos: {res['files_transferred']}"
+            )
+            self.last_error = ""
+
+        if enable_auto:
+            self._ensure_loop()
+        else:
+            self.pause_auto()
+        return res
+
+    def _ensure_loop(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            while not self._stop_event.wait(self.interval_seconds):
+                if not self.auto_enabled or self._client is None:
+                    continue
+                with self._lock:
+                    if not self.auto_enabled or self._client is None:
+                        continue
+                    try:
+                        res = self._client.sync_now()
+                        self.last_sync_at = datetime.now().strftime("%H:%M:%S")
+                        self.last_summary = (
+                            f"Enviados: {res['pushed']} | Recebidos: {res['pulled']} | Arquivos: {res['files_transferred']}"
+                        )
+                        self.last_error = ""
+                    except Exception as exc:
+                        # Tenta reautenticar uma vez se o token JWT tiver expirado (HTTP 401)
+                        if "401" in str(exc) and self.email and self._password:
+                            try:
+                                self._client.sign_in(self.email, self._password)
+                                res = self._client.sync_now()
+                                self.last_sync_at = datetime.now().strftime("%H:%M:%S")
+                                self.last_summary = (
+                                    f"Enviados: {res['pushed']} | Recebidos: {res['pulled']} | Arquivos: {res['files_transferred']}"
+                                )
+                                self.last_error = ""
+                                continue
+                            except Exception as exc2:
+                                self.last_error = str(exc2)
+                        else:
+                            self.last_error = str(exc)
+
+        self._thread = threading.Thread(target=_loop, name="gro-cloud-autosync", daemon=True)
+        self._thread.start()
+
+    def pause_auto(self) -> None:
+        self.auto_enabled = False
+        self._stop_event.set()
+        self._password = ""
+
+    def stop(self) -> None:
+        self.pause_auto()
+        self._client = None
