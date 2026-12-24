@@ -1,6 +1,7 @@
+import threading
 import customtkinter as ctk
 from tkinter import messagebox, simpledialog
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 from src.config import (
     COLOR_ACCENT,
@@ -9,21 +10,30 @@ from src.config import (
     COLOR_BG_MAIN,
     COLOR_DANGER,
     COLOR_DANGER_HOVER,
+    COLOR_INFO,
     COLOR_PRIMARY,
     COLOR_TEXT,
     COLOR_TEXT_MUTED,
 )
 from src.database import Database
+from src.sync_service import CloudAutoSyncManager
 from src.ui.theme import FONT_BODY, FONT_BUTTON, FONT_SECTION, FONT_SMALL, FONT_TITLE
 
 
 class UsersAdminView(ctk.CTkScrollableFrame):
     """Tela exclusiva do ADM: cadastro/gestão de usuários e monitoramento (log de auditoria)."""
 
-    def __init__(self, master, db: Database, current_user: Dict[str, Any]):
+    def __init__(
+        self,
+        master,
+        db: Database,
+        current_user: Dict[str, Any],
+        cloud_sync_manager: Optional[CloudAutoSyncManager] = None,
+    ):
         super().__init__(master, fg_color=COLOR_BG_MAIN)
         self.db = db
         self.current_user = current_user
+        self.cloud_sync_manager = cloud_sync_manager
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -53,7 +63,9 @@ class UsersAdminView(ctk.CTkScrollableFrame):
         row1.pack(fill="x", padx=20, pady=4)
         self.e_fullname = ctk.CTkEntry(row1, placeholder_text="Nome Completo", font=FONT_BODY, height=36)
         self.e_fullname.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self.e_registry = ctk.CTkEntry(row1, placeholder_text="Registro (CREA/MTE - opcional)", font=FONT_BODY, height=36, width=220)
+        self.e_email = ctk.CTkEntry(row1, placeholder_text="E-mail (para login no PWA/Nuvem)", font=FONT_BODY, height=36, width=250)
+        self.e_email.pack(side="left", padx=(0, 8))
+        self.e_registry = ctk.CTkEntry(row1, placeholder_text="Registro (CREA/MTE - opcional)", font=FONT_BODY, height=36, width=210)
         self.e_registry.pack(side="left")
 
         row2 = ctk.CTkFrame(form_card, fg_color="transparent")
@@ -75,7 +87,7 @@ class UsersAdminView(ctk.CTkScrollableFrame):
         self.cb_role.set("VISTORIADOR")
         self.cb_role.pack(side="left", padx=(0, 8))
 
-        ctk.CTkButton(
+        self.btn_add_user = ctk.CTkButton(
             row2,
             text="+ Cadastrar",
             font=FONT_BUTTON,
@@ -84,9 +96,34 @@ class UsersAdminView(ctk.CTkScrollableFrame):
             height=36,
             width=120,
             command=self._add_user,
+        )
+        self.btn_add_user.pack(side="right")
+
+        row3 = ctk.CTkFrame(form_card, fg_color="transparent")
+        row3.pack(fill="x", padx=20, pady=(4, 6))
+        cloud_ready = bool(self.cloud_sync_manager and self.cloud_sync_manager.is_authenticated)
+        self.create_cloud_var = ctk.BooleanVar(value=cloud_ready)
+        ctk.CTkCheckBox(
+            row3,
+            text="Cadastrar também na Nuvem (Supabase / PWA) — permite login imediato no celular",
+            variable=self.create_cloud_var,
+            font=FONT_SMALL,
+            text_color=COLOR_TEXT,
+        ).pack(side="left")
+
+        cloud_hint = (
+            "Nuvem conectada (pronto para criar no Supabase)."
+            if cloud_ready
+            else "Dica: conecte na aba 'Sincronização' primeiro para criar usuários direto na Nuvem."
+        )
+        ctk.CTkLabel(
+            row3,
+            text=cloud_hint,
+            font=FONT_SMALL,
+            text_color=COLOR_ACCENT if cloud_ready else COLOR_INFO,
         ).pack(side="right")
 
-        ctk.CTkLabel(form_card, text="", height=6).pack()
+        ctk.CTkLabel(form_card, text="", height=4).pack()
 
         # Cartão: Lista de Usuários
         list_card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
@@ -125,11 +162,13 @@ class UsersAdminView(ctk.CTkScrollableFrame):
 
     def _add_user(self) -> None:
         full_name = self.e_fullname.get().strip()
+        email = self.e_email.get().strip().lower()
         registry = self.e_registry.get().strip()
         username = self.e_username.get().strip().lower()
         password = self.e_password.get()
         recovery = self.e_recovery.get().strip()
         role = self.cb_role.get()
+        create_cloud = bool(self.create_cloud_var.get())
 
         if not full_name or not username:
             messagebox.showwarning("Dados incompletos", "Informe o nome completo e o login.")
@@ -137,7 +176,88 @@ class UsersAdminView(ctk.CTkScrollableFrame):
         if len(password) < 6:
             messagebox.showwarning("Senha curta", "A senha deve ter no mínimo 6 caracteres.")
             return
+        if create_cloud:
+            if not email or "@" not in email:
+                messagebox.showwarning(
+                    "E-mail obrigatório para Nuvem",
+                    "Informe um e-mail válido para cadastrar o usuário no Supabase/PWA (ou desmarque a opção de Nuvem).",
+                )
+                return
+            if not self.cloud_sync_manager or not self.cloud_sync_manager.is_authenticated:
+                messagebox.showwarning(
+                    "Nuvem desconectada",
+                    "Entre na sua conta ADM na aba 'Sincronização' (Supabase) primeiro, ou desmarque 'Cadastrar na Nuvem' para salvar apenas localmente.",
+                )
+                return
 
+        if not create_cloud:
+            self._finish_local_user_create(username, full_name, role, password, registry, recovery, email, None)
+            return
+
+        self.btn_add_user.configure(state="disabled", text="Criando...")
+
+        def worker() -> None:
+            try:
+                cloud_res = self.cloud_sync_manager.create_cloud_user(
+                    email=email,
+                    password=password,
+                    username=username,
+                    full_name=full_name,
+                    role=role,
+                    registry=registry,
+                )
+                cloud_uuid = cloud_res.get("sync_uuid") or None
+                self.after(
+                    0,
+                    lambda: self._on_cloud_user_result(
+                        True, "", username, full_name, role, password, registry, recovery, email, cloud_uuid
+                    ),
+                )
+            except Exception as exc:
+                self.after(
+                    0,
+                    lambda err=str(exc): self._on_cloud_user_result(
+                        False, err, username, full_name, role, password, registry, recovery, email, None
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_cloud_user_result(
+        self,
+        ok: bool,
+        err: str,
+        username: str,
+        full_name: str,
+        role: str,
+        password: str,
+        registry: str,
+        recovery: str,
+        email: str,
+        cloud_uuid: Optional[str],
+    ) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_add_user.configure(state="normal", text="+ Cadastrar")
+        if not ok:
+            messagebox.showerror(
+                "Erro ao cadastrar na Nuvem",
+                f"Não foi possível criar o usuário no Supabase:\n\n{err}\n\nNenhum cadastro local foi criado.",
+            )
+            return
+        self._finish_local_user_create(username, full_name, role, password, registry, recovery, email, cloud_uuid)
+
+    def _finish_local_user_create(
+        self,
+        username: str,
+        full_name: str,
+        role: str,
+        password: str,
+        registry: str,
+        recovery: str,
+        email: str,
+        cloud_uuid: Optional[str],
+    ) -> None:
         try:
             self.db.create_user(
                 username,
@@ -146,18 +266,28 @@ class UsersAdminView(ctk.CTkScrollableFrame):
                 password,
                 registry=registry,
                 recovery_phrase=recovery,
+                email=email,
+                sync_uuid=cloud_uuid,
                 actor=self.current_user,
             )
             self.e_fullname.delete(0, "end")
+            self.e_email.delete(0, "end")
             self.e_registry.delete(0, "end")
             self.e_username.delete(0, "end")
             self.e_password.delete(0, "end")
             self.e_recovery.delete(0, "end")
             self._refresh_users()
             self._refresh_logs()
-            messagebox.showinfo("Sucesso", f"Usuário '{username}' cadastrado como {role}.")
+            if cloud_uuid:
+                messagebox.showinfo(
+                    "Sucesso (PC + Nuvem)",
+                    f"Usuário '{username}' ({role}) cadastrado no PC e no Supabase!\n"
+                    f"Ele já pode acessar o PWA no celular usando o e-mail '{email}' e a senha definida.",
+                )
+            else:
+                messagebox.showinfo("Sucesso", f"Usuário '{username}' cadastrado localmente como {role}.")
         except Exception as exc:
-            messagebox.showerror("Erro ao cadastrar", f"Não foi possível cadastrar (usuário já existe?):\n{exc}")
+            messagebox.showerror("Erro ao cadastrar", f"Não foi possível cadastrar localmente (usuário já existe?):\n{exc}")
 
     def _refresh_users(self) -> None:
         for w in self.users_container.winfo_children():
@@ -172,9 +302,10 @@ class UsersAdminView(ctk.CTkScrollableFrame):
             badge_color = COLOR_ACCENT if u["active"] else COLOR_DANGER
             last_login = u["last_login"] or "Nunca acessou"
             reg = f" | Reg: {u['registry']}" if u["registry"] else ""
+            mail = f" | E-mail: {u['email']}" if u.get("email") else ""
 
             info = (
-                f"{u['full_name']} ({u['username']})  —  [{u['role']}]{reg}\n"
+                f"{u['full_name']} ({u['username']})  —  [{u['role']}]{reg}{mail}\n"
                 f"Último acesso: {last_login}"
             )
             ctk.CTkLabel(row, text=info, font=FONT_SMALL, text_color=COLOR_TEXT, justify="left").pack(

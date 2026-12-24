@@ -67,6 +67,8 @@ class Database:
             user_cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
             if "recovery_hash" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN recovery_hash TEXT DEFAULT ''")
+            if "email" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''")
 
             visit_cols = [r["name"] for r in conn.execute("PRAGMA table_info(scheduled_visits)").fetchall()]
             if "client_id" not in visit_cols:
@@ -515,23 +517,41 @@ class Database:
         password: str,
         registry: str = "",
         recovery_phrase: str = "",
+        email: str = "",
+        sync_uuid: Optional[str] = None,
         actor: Optional[Dict[str, Any]] = None,
     ) -> int:
         uname = username.strip().lower()
+        clean_email = email.strip().lower()
         pw_hash = hash_password(password)
         rec_norm = recovery_phrase.strip().lower()
         rec_hash = hash_password(rec_norm) if rec_norm else ""
+        final_uuid = (sync_uuid or "").strip() or _new_uuid()
+        sync_st = "SYNCED" if sync_uuid else "PENDING"
         with self._connect() as conn:
             dev_id = self._ensure_sync_state(conn)
             cur = conn.execute(
                 """
                 INSERT INTO users (
-                    username, full_name, role, registry, password_hash, recovery_hash,
+                    username, full_name, role, registry, email, password_hash, recovery_hash,
                     active, created_at, sync_uuid, updated_at, sync_status, origin_device_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'PENDING', ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                 """,
-                (uname, full_name.strip(), role, registry.strip(), pw_hash, rec_hash, _now_iso(), _new_uuid(), _now_utc_iso(), dev_id),
+                (
+                    uname,
+                    full_name.strip(),
+                    role,
+                    registry.strip(),
+                    clean_email,
+                    pw_hash,
+                    rec_hash,
+                    _now_iso(),
+                    final_uuid,
+                    _now_utc_iso(),
+                    sync_st,
+                    dev_id,
+                ),
             )
             new_id = cur.lastrowid
         actor_id = actor["id"] if actor else new_id

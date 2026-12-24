@@ -1271,6 +1271,35 @@ class SupabaseCloudSyncClient:
             "files_transferred": total_files,
         }
 
+    def create_cloud_user(
+        self,
+        email: str,
+        password: str,
+        username: str,
+        full_name: str,
+        role: str,
+        registry: str = "",
+    ) -> Dict[str, Any]:
+        """Chama a Edge Function admin-create-user usando o JWT do ADM autenticado."""
+        if not self.access_token:
+            raise RuntimeError("Conecte sua conta ADM no Supabase (aba Sincronização) antes de criar usuários na nuvem.")
+        status, data = self._request_json(
+            "POST",
+            "/functions/v1/admin-create-user",
+            body={
+                "email": email.strip().lower(),
+                "password": password,
+                "username": username.strip().lower(),
+                "full_name": full_name.strip(),
+                "role": role.strip().upper(),
+                "registry": registry.strip(),
+            },
+        )
+        if not isinstance(data, dict) or not data.get("ok"):
+            err_msg = (data.get("error") if isinstance(data, dict) else str(data)) or f"HTTP {status}"
+            raise RuntimeError(err_msg)
+        return data
+
 
 class CloudAutoSyncManager:
     """Gerencia a sessao Supabase e o Auto-Sync em segundo plano no Desktop (padrao: 60s)."""
@@ -1294,6 +1323,32 @@ class CloudAutoSyncManager:
     @property
     def is_running(self) -> bool:
         return self.auto_enabled and self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_authenticated(self) -> bool:
+        return self._client is not None and bool(self._client.access_token)
+
+    def create_cloud_user(
+        self,
+        email: str,
+        password: str,
+        username: str,
+        full_name: str,
+        role: str,
+        registry: str = "",
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self._client is None or not self._client.access_token:
+                raise RuntimeError(
+                    "Conecte sua conta ADM na aba 'Sincronização' (Supabase) antes de cadastrar usuários na nuvem."
+                )
+            try:
+                return self._client.create_cloud_user(email, password, username, full_name, role, registry=registry)
+            except Exception as exc:
+                if "401" in str(exc) and self.email and self._password:
+                    self._client.sign_in(self.email, self._password)
+                    return self._client.create_cloud_user(email, password, username, full_name, role, registry=registry)
+                raise
 
     def connect_and_sync(
         self,

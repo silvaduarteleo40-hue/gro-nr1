@@ -234,7 +234,7 @@ class MainApp(ctk.CTk):
             if self.current_user["role"] != "ADM":
                 messagebox.showwarning("Acesso restrito", "Apenas administradores podem acessar esta área.")
                 return
-            self.active_view = UsersAdminView(self.content_area, self.db, self.current_user)
+            self.active_view = UsersAdminView(self.content_area, self.db, self.current_user, self.cloud_sync_manager)
             self.active_view.pack(fill="both", expand=True)
         elif key == "settings":
             self.active_view = SettingsView(self.content_area, self.db, self.current_user)
