@@ -15,7 +15,7 @@ import {
   wipeAllOperationalMobileData,
 } from "./lib/storage";
 import { DEFAULT_ANON_KEY, DEFAULT_CLOUD_URL } from "./lib/cloudConfig";
-import { signInSupabase, syncViaLocalWifi, syncViaSupabaseCloud } from "./lib/syncEngine";
+import { signInSupabase, syncViaSupabaseCloud } from "./lib/syncEngine";
 
 const STATUS_LIST = [
   { key: "CONFORME", label: "Conforme" },
@@ -62,13 +62,7 @@ export default function App() {
   const [clientSigName, setClientSigName] = useState("");
   const [clientSigDoc, setClientSigDoc] = useState("");
 
-  // Configuracao Opcao A (Wi-Fi Local)
-  const [wifiHost, setWifiHost] = useState("");
-  const [wifiPort, setWifiPort] = useState("8765");
-  const [wifiPin, setWifiPin] = useState("");
-  const [inspectorUsername, setInspectorUsername] = useState("");
-
-  // Configuracao Opcao C (Supabase Auto-Sync 4G) — token mantido apenas em memoria!
+  // Configuracao Nuvem (Supabase Auto-Sync 4G) — token mantido apenas em memoria!
   const [cloudUrl, setCloudUrl] = useState(DEFAULT_CLOUD_URL);
   const [anonKey, setAnonKey] = useState(DEFAULT_ANON_KEY);
   const [showCloudAdvanced, setShowCloudAdvanced] = useState(false);
@@ -107,36 +101,7 @@ export default function App() {
   useEffect(() => {
     (async () => {
       await getOrCreateDeviceId();
-      const savedHost = await kvGet("wifi_host", "");
-      const savedPort = await kvGet("wifi_port", "8765");
-
-      // Leitura automatica do QR Code aberto pelo celular: http://<IP>:<PORTA>/?host=...&port=...&pin=...
       const params = new URLSearchParams(window.location.search);
-      const qHost = (params.get("host") || "").trim();
-      const qPort = (params.get("port") || "").trim();
-      const qPin = (params.get("pin") || "").trim();
-
-      if (qHost || qPin) {
-        const finalHost = qHost || window.location.hostname || savedHost;
-        const finalPort = qPort || window.location.port || savedPort || "8765";
-        setWifiHost(finalHost);
-        setWifiPort(finalPort);
-        if (qPin) setWifiPin(qPin);
-        await kvSet("wifi_host", finalHost);
-        await kvSet("wifi_port", finalPort);
-        setTab("sync");
-        setBanner({
-          type: "info",
-          text: "Pareamento via QR Code carregado! IP, Porta e PIN preenchidos — toque em 'Sincronizar Direto com o PC'.",
-        });
-        // Limpa o PIN da barra de endereco por seguranca
-        window.history.replaceState({}, "", window.location.pathname);
-      } else {
-        setWifiHost(savedHost || (window.location.hostname !== "localhost" ? window.location.hostname : ""));
-        setWifiPort(savedPort || window.location.port || "8765");
-      }
-
-      setInspectorUsername(await kvGet("inspector_username", ""));
 
       // Leitura automatica do QR Code Nuvem gerado pelo PC: https://.../#sb_url=...&sb_key=...
       const rawHash = (window.location.hash || "").replace(/^#/, "");
@@ -509,33 +474,6 @@ export default function App() {
     });
     if (online && cloudToken && autoSync4g) {
       triggerCloudAutoSync();
-    }
-  }
-
-  async function handleWifiSync() {
-    setBusy(true);
-    setBanner({ type: "info", text: "Sincronizando via Wi-Fi Local com o PC..." });
-    try {
-      await kvSet("wifi_host", wifiHost.trim());
-      await kvSet("wifi_port", wifiPort.trim());
-      await kvSet("inspector_username", inspectorUsername.trim().toLowerCase());
-
-      const res = await syncViaLocalWifi({
-        host: wifiHost,
-        port: wifiPort,
-        pin: wifiPin,
-        inspectorUsername,
-        autoPurge: true,
-      });
-      await refreshLocalData();
-      setBanner({
-        type: "info",
-        text: `Wi-Fi Local OK! ${res.pushedRecords} registros enviados, ${res.verifiedFiles} mídias verificadas por SHA-256, ${res.visitsLoaded} visitas carregadas e ${formatBytes(res.freedBytes)} liberados do celular.`,
-      });
-    } catch (err) {
-      setBanner({ type: "err", text: err.message });
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -1122,46 +1060,6 @@ export default function App() {
                 onClick={handleCloudLoginAndSync}
               >
                 {cloudToken ? "Sincronizar com Nuvem Agora" : "Entrar e Sincronizar (Nuvem 4G)"}
-              </button>
-            </div>
-
-            <div className="card">
-              <h3>Opção A — Wi-Fi Local Direto com o PC (.exe)</h3>
-              <p className="muted">
-                No escritório, abra "Sincronização" no programa do PC, clique em Iniciar Servidor e informe abaixo:
-              </p>
-              <div className="row">
-                <div className="field">
-                  <label>IP do PC</label>
-                  <input value={wifiHost} placeholder="192.168.0.105" onChange={(e) => setWifiHost(e.target.value)} />
-                </div>
-                <div className="field">
-                  <label>Porta</label>
-                  <input value={wifiPort} onChange={(e) => setWifiPort(e.target.value)} />
-                </div>
-              </div>
-              <div className="row">
-                <div className="field">
-                  <label>PIN (6 dígitos do PC)</label>
-                  <input value={wifiPin} placeholder="000000" onChange={(e) => setWifiPin(e.target.value)} />
-                </div>
-                <div className="field">
-                  <label>Usuário Vistoriador (opcional)</label>
-                  <input
-                    value={inspectorUsername}
-                    placeholder="ex.: rogerio"
-                    onChange={(e) => setInspectorUsername(e.target.value)}
-                  />
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn-primary"
-                style={{ width: "100%" }}
-                disabled={busy}
-                onClick={handleWifiSync}
-              >
-                Sincronizar Direto com o PC (Wi-Fi Local)
               </button>
             </div>
 
