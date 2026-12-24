@@ -1,9 +1,25 @@
+from datetime import datetime, timezone
 import json
 import threading
 from urllib.parse import urlencode
 import customtkinter as ctk
 from tkinter import messagebox
 from typing import Any, Dict, Optional
+
+
+def _format_local_dt(raw: Optional[str]) -> str:
+    """Converte timestamp UTC ISO (ex.: 2026-12-24T22:57:46Z) para horario local DD/MM/AAAA HH:MM:SS."""
+    txt = (raw or "").strip()
+    if not txt:
+        return "Nunca"
+    try:
+        norm = txt[:-1] + "+00:00" if txt.endswith("Z") else txt
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%d/%m/%Y %H:%M:%S")
+    except Exception:
+        return txt
 
 from src.config import (
     COLOR_ACCENT,
@@ -89,7 +105,7 @@ class SyncView(ctk.CTkScrollableFrame):
         summary_txt = (
             f"ID do PC: {state.get('device_id', '-')[:13]}...  |  "
             f"Registros pendentes de envio: {total_pending}\n"
-            f"Última sincronização Nuvem (Supabase): {state.get('last_cloud_sync_at') or 'Nunca'}"
+            f"Última sincronização Nuvem (Supabase): {_format_local_dt(state.get('last_cloud_sync_at'))}"
         )
         ctk.CTkLabel(
             status_card,
@@ -258,7 +274,7 @@ class SyncView(ctk.CTkScrollableFrame):
         else:
             for lg in logs:
                 line = (
-                    f"[{lg['created_at']}]  {lg['channel']} ({lg['direction']})  •  {lg['status']}  |  "
+                    f"[{_format_local_dt(lg['created_at'])}]  {lg['channel']} ({lg['direction']})  •  {lg['status']}  |  "
                     f"Enviados: {lg['records_pushed']}  Recebidos: {lg['records_pulled']}  "
                     f"Arquivos: {lg['files_transferred']}  —  {lg['details']}"
                 )

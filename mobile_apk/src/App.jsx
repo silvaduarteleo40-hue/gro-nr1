@@ -17,6 +17,13 @@ import {
 import { DEFAULT_ANON_KEY, DEFAULT_CLOUD_URL } from "./lib/cloudConfig";
 import { signInSupabase, syncViaSupabaseCloud } from "./lib/syncEngine";
 
+function formatLocalBrDateTime(raw) {
+  if (!raw) return "";
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return raw;
+  return dt.toLocaleString("pt-BR");
+}
+
 const STATUS_LIST = [
   { key: "CONFORME", label: "Conforme" },
   { key: "NAO_CONFORME", label: "Não Conforme" },
@@ -970,7 +977,7 @@ export default function App() {
             <div className="card">
               <h3>Armazenamento Local & Auto-Limpeza</h3>
               <p className="muted">
-                Último sync: <strong>{lastSyncInfo.at || "Nunca"}</strong> ({lastSyncInfo.channel || "—"})<br />
+                Último sync: <strong>{formatLocalBrDateTime(lastSyncInfo.at) || "Nunca"}</strong> ({lastSyncInfo.channel || "—"})<br />
                 Pendências de envio: <strong>{stats.pendingTotal}</strong> | Mídias ocupando espaço:{" "}
                 <strong>{formatBytes(stats.totalMediaBytes)}</strong>
               </p>
