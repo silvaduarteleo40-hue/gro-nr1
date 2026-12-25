@@ -577,7 +577,7 @@ class Database:
     def list_users(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, username, full_name, role, registry, active, created_at, last_login FROM users ORDER BY role, full_name"
+                "SELECT id, username, full_name, role, registry, email, active, created_at, last_login FROM users ORDER BY role, full_name"
             ).fetchall()
             return [dict(r) for r in rows]
 
