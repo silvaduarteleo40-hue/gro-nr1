@@ -1,10 +1,13 @@
 import os
 import shutil
+import threading
+import webbrowser
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
 from typing import Dict, Any
 
 from src.config import (
+    APP_VERSION,
     ASSETS_DIR,
     COLOR_ACCENT,
     COLOR_ACCENT_HOVER,
@@ -12,6 +15,7 @@ from src.config import (
     COLOR_BG_MAIN,
     COLOR_DANGER,
     COLOR_DANGER_HOVER,
+    COLOR_INFO,
     COLOR_PRIMARY,
     COLOR_TEXT,
     COLOR_TEXT_MUTED,
@@ -19,8 +23,10 @@ from src.config import (
 )
 from src.database import Database
 from src.lgpd_texts import THIRD_PARTIES_AND_LICENSES_TEXT
+from src.licensing import format_plan_summary, get_plan_spec, validate_license_key
 from src.ui.lgpd_dialog import LgpdConsentDialog
 from src.ui.theme import FONT_BODY, FONT_BUTTON, FONT_SECTION, FONT_SMALL, FONT_TITLE
+from src.updater import apply_update_and_restart, check_for_updates, download_and_prepare_update
 
 
 class SettingsView(ctk.CTkScrollableFrame):
@@ -50,6 +56,83 @@ class SettingsView(ctk.CTkScrollableFrame):
         ).pack(anchor="w", padx=24, pady=(0, 14))
 
         cfg = self.db.get_company_config()
+
+        # Cartão Licença (Chave de Ativação) e Atualizações
+        lic_card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
+        lic_card.pack(fill="x", padx=24, pady=(0, 16))
+
+        ctk.CTkLabel(
+            lic_card,
+            text="Licença de Uso (Chave de Ativação) e Atualizações",
+            font=FONT_SECTION,
+            text_color=COLOR_PRIMARY,
+        ).pack(anchor="w", padx=20, pady=(16, 6))
+
+        plan_tier = (cfg.get("plan_tier") or "AVALIACAO").strip().upper()
+        spec = get_plan_spec(plan_tier)
+        self.plan_label = ctk.CTkLabel(
+            lic_card,
+            text=f"Plano Ativo: {spec['label']}   •   Versão instalada: v{APP_VERSION}",
+            font=FONT_BODY,
+            text_color=COLOR_ACCENT,
+        )
+        self.plan_label.pack(anchor="w", padx=20, pady=(0, 2))
+
+        self.plan_summary_label = ctk.CTkLabel(
+            lic_card,
+            text=format_plan_summary(plan_tier),
+            font=FONT_SMALL,
+            text_color=COLOR_TEXT_MUTED,
+        )
+        self.plan_summary_label.pack(anchor="w", padx=20, pady=(0, 10))
+
+        lic_row = ctk.CTkFrame(lic_card, fg_color="transparent")
+        lic_row.pack(fill="x", padx=20, pady=(0, 10))
+        ctk.CTkLabel(lic_row, text="Chave de Ativação:", font=FONT_SMALL, text_color=COLOR_TEXT, width=140, anchor="w").pack(
+            side="left"
+        )
+        self.e_license_key = ctk.CTkEntry(
+            lic_row,
+            placeholder_text="GRO-PRO-2026-XXXXXX-XXXX",
+            font=FONT_BODY,
+            height=36,
+        )
+        if cfg.get("license_key"):
+            self.e_license_key.insert(0, cfg.get("license_key", ""))
+        if not self.is_admin:
+            self.e_license_key.configure(state="disabled")
+        self.e_license_key.pack(side="left", fill="x", expand=True, padx=(8, 8))
+
+        if self.is_admin:
+            ctk.CTkButton(
+                lic_row,
+                text="Ativar Chave",
+                font=FONT_BUTTON,
+                fg_color=COLOR_ACCENT,
+                hover_color=COLOR_ACCENT_HOVER,
+                height=36,
+                width=130,
+                command=self._activate_license,
+            ).pack(side="left", padx=(0, 8))
+
+        self.btn_check_update = ctk.CTkButton(
+            lic_row,
+            text="Verificar Atualizações",
+            font=FONT_SMALL,
+            fg_color=COLOR_PRIMARY,
+            height=36,
+            width=165,
+            command=self._check_updates_manual,
+        )
+        self.btn_check_update.pack(side="left")
+
+        self.update_status_label = ctk.CTkLabel(
+            lic_card,
+            text="",
+            font=FONT_SMALL,
+            text_color=COLOR_INFO,
+        )
+        self.update_status_label.pack(anchor="w", padx=20, pady=(0, 12))
 
         # Cartão Dados da Empresa
         card = ctk.CTkFrame(self, fg_color=COLOR_BG_CARD, corner_radius=10)
@@ -239,6 +322,100 @@ class SettingsView(ctk.CTkScrollableFrame):
             messagebox.showinfo("Exportado", f"Dados exportados com sucesso para:\n{path}")
         except Exception as exc:
             messagebox.showerror("Erro na exportação", str(exc))
+
+    def _activate_license(self) -> None:
+        raw_key = self.e_license_key.get().strip().upper()
+        ok, plan_tier, msg = validate_license_key(raw_key)
+        if not ok:
+            messagebox.showwarning("Chave inválida", msg)
+            return
+        self.db.update_license(raw_key, plan_tier, actor=self.current_user)
+        spec = get_plan_spec(plan_tier)
+        self.plan_label.configure(text=f"Plano Ativo: {spec['label']}   •   Versão instalada: v{APP_VERSION}")
+        self.plan_summary_label.configure(text=format_plan_summary(plan_tier))
+        messagebox.showinfo(
+            "Licença Ativada",
+            f"{msg}\n\nRecursos liberados:\n{format_plan_summary(plan_tier)}",
+        )
+
+    def _check_updates_manual(self) -> None:
+        self.btn_check_update.configure(state="disabled", text="Verificando...")
+        self.update_status_label.configure(text="Consultando servidor de atualizações...", text_color=COLOR_INFO)
+
+        def worker() -> None:
+            info = check_for_updates(APP_VERSION)
+            self.after(0, lambda: self._on_update_check_done(info))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_done(self, info: Dict[str, Any]) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_check_update.configure(state="normal", text="Verificar Atualizações")
+        if info.get("error"):
+            self.update_status_label.configure(
+                text=f"Não foi possível verificar agora (offline ou sem release publicada): {info['error'][:90]}",
+                text_color=COLOR_TEXT_MUTED,
+            )
+            return
+        if not info.get("available"):
+            self.update_status_label.configure(
+                text=f"Você já está na versão mais recente (v{APP_VERSION}).",
+                text_color=COLOR_ACCENT,
+            )
+            return
+
+        latest = info["latest_version"]
+        notes = (info.get("release_notes") or "Melhorias e correções gerais.")[:500]
+        self.update_status_label.configure(
+            text=f"Nova versão disponível: {latest}!",
+            text_color=COLOR_ACCENT,
+        )
+        if not info.get("download_url"):
+            if messagebox.askyesno(
+                f"Nova versão {latest}",
+                f"A versão {latest} está disponível.\n\nNovidades:\n{notes}\n\nDeseja abrir a página de download?",
+            ):
+                webbrowser.open(info["html_url"])
+            return
+
+        if messagebox.askyesno(
+            f"Atualizar para {latest}",
+            f"Nova versão {latest} disponível!\n\nNovidades:\n{notes}\n\n"
+            "Seus dados locais e PDFs serão 100% preservados.\nDeseja baixar e atualizar automaticamente agora?",
+        ):
+            self._start_download_update(info)
+
+    def _start_download_update(self, info: Dict[str, Any]) -> None:
+        self.btn_check_update.configure(state="disabled", text="Baixando...")
+        self.update_status_label.configure(text="Baixando nova versão e validando integridade SHA-256...", text_color=COLOR_INFO)
+
+        def worker() -> None:
+            try:
+                tmp_exe = download_and_prepare_update(info["download_url"], info.get("expected_sha256", ""))
+                self.after(0, lambda: self._finish_apply_update(tmp_exe))
+            except Exception as exc:
+                self.after(0, lambda err=str(exc): self._on_update_error(err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_apply_update(self, tmp_exe: str) -> None:
+        try:
+            apply_update_and_restart(tmp_exe)
+            messagebox.showinfo(
+                "Atualizando...",
+                "Download concluído e verificado! O programa será fechado e reaberto automaticamente na nova versão.",
+            )
+            self.winfo_toplevel().destroy()
+        except Exception as exc:
+            self._on_update_error(str(exc))
+
+    def _on_update_error(self, err: str) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_check_update.configure(state="normal", text="Verificar Atualizações")
+        self.update_status_label.configure(text=f"Falha na atualização: {err}", text_color=COLOR_DANGER)
+        messagebox.showerror("Erro na Atualização", err)
 
     def _purge_data(self) -> None:
         confirm = messagebox.askyesno(

@@ -1,4 +1,6 @@
 import os
+import threading
+import webbrowser
 import customtkinter as ctk
 from tkinter import messagebox
 from typing import Dict, Any, Optional
@@ -18,7 +20,9 @@ from src.config import (
     COLOR_TEXT_MUTED,
 )
 from src.database import Database
+from src.licensing import has_feature
 from src.sync_service import CloudAutoSyncManager, LocalWifiSyncServer
+from src.updater import apply_update_and_restart, check_for_updates, download_and_prepare_update
 from src.ui.calendar_view import CalendarView
 from src.ui.checklist_editor_view import ChecklistEditorView
 from src.ui.clients_view import ClientsView
@@ -132,7 +136,7 @@ class MainApp(ctk.CTk):
             ("calendar", "Calendário de Visitas"),
             ("inspections", "Inspeções NR-1"),
             ("checklist", "Editor do Checklist NR-1"),
-            ("sync", "Sincronização (PC ↔ APK)"),
+            ("sync", "Sincronização (Nuvem / PWA)"),
             ("settings", "Empresa e Privacidade"),
         ]
         if self.current_user["role"] == "ADM":
@@ -172,9 +176,122 @@ class MainApp(ctk.CTk):
             text_color="#A0AEC0",
         ).pack(side="bottom", pady=(0, 4))
 
-        # Área principal (60% - Fundo Claro)
-        self.content_area = ctk.CTkFrame(self, fg_color=COLOR_BG_MAIN, corner_radius=0)
-        self.content_area.pack(side="right", fill="both", expand=True)
+        # Área principal (60% - Fundo Claro) com container superior opcional para aviso de atualização
+        right_shell = ctk.CTkFrame(self, fg_color=COLOR_BG_MAIN, corner_radius=0)
+        right_shell.pack(side="right", fill="both", expand=True)
+
+        self.update_banner_host = ctk.CTkFrame(right_shell, fg_color=COLOR_BG_MAIN, height=0)
+        self.update_banner_host.pack(fill="x")
+
+        self.content_area = ctk.CTkFrame(right_shell, fg_color=COLOR_BG_MAIN, corner_radius=0)
+        self.content_area.pack(fill="both", expand=True)
+
+        # Verifica atualizacoes em segundo plano sem travar a tela (silencioso se offline)
+        self.after(3000, self._schedule_update_check)
+
+    def _schedule_update_check(self) -> None:
+        def worker() -> None:
+            info = check_for_updates(APP_VERSION)
+            if info.get("available"):
+                self.after(0, lambda: self._show_update_banner(info))
+
+        threading.Thread(target=worker, name="gro-update-check", daemon=True).start()
+
+    def _show_update_banner(self, info: Dict[str, Any]) -> None:
+        if not self.winfo_exists() or not hasattr(self, "update_banner_host"):
+            return
+        for w in self.update_banner_host.winfo_children():
+            w.destroy()
+
+        latest = info.get("latest_version", "")
+        banner = ctk.CTkFrame(self.update_banner_host, fg_color="#E6F4EA", corner_radius=0)
+        banner.pack(fill="x")
+
+        ctk.CTkLabel(
+            banner,
+            text=f"Nova versão disponível ({latest}) — seus dados locais serão preservados.",
+            font=FONT_SMALL,
+            text_color=COLOR_PRIMARY,
+        ).pack(side="left", padx=16, pady=8)
+
+        ctk.CTkButton(
+            banner,
+            text="Depois",
+            font=FONT_SMALL,
+            fg_color="transparent",
+            text_color=COLOR_TEXT_MUTED,
+            hover_color="#D1E7DD",
+            width=64,
+            height=28,
+            command=banner.destroy,
+        ).pack(side="right", padx=(4, 12), pady=6)
+
+        ctk.CTkButton(
+            banner,
+            text="Ver novidades",
+            font=FONT_SMALL,
+            fg_color=COLOR_PRIMARY,
+            hover_color=COLOR_PRIMARY_HOVER,
+            width=105,
+            height=28,
+            command=lambda: messagebox.showinfo(
+                f"Novidades da versão {latest}",
+                (info.get("release_notes") or "Melhorias e correções gerais.")[:1200],
+            ),
+        ).pack(side="right", padx=4, pady=6)
+
+        if info.get("download_url"):
+            btn_upd = ctk.CTkButton(
+                banner,
+                text="Atualizar agora",
+                font=FONT_SMALL,
+                fg_color=COLOR_ACCENT,
+                hover_color=COLOR_ACCENT_HOVER,
+                width=118,
+                height=28,
+            )
+
+            def _do_update() -> None:
+                btn_upd.configure(state="disabled", text="Baixando...")
+
+                def dl_worker() -> None:
+                    try:
+                        tmp_exe = download_and_prepare_update(info["download_url"], info.get("expected_sha256", ""))
+                        self.after(0, lambda: _apply(tmp_exe))
+                    except Exception as exc:
+                        self.after(0, lambda err=str(exc): _fail(err))
+
+                def _apply(tmp_exe: str) -> None:
+                    try:
+                        apply_update_and_restart(tmp_exe)
+                        messagebox.showinfo(
+                            "Atualizando...",
+                            "Nova versão validada (SHA-256)! O programa será reiniciado automaticamente.",
+                        )
+                        self._on_close()
+                    except Exception as exc:
+                        _fail(str(exc))
+
+                def _fail(err: str) -> None:
+                    if btn_upd.winfo_exists():
+                        btn_upd.configure(state="normal", text="Atualizar agora")
+                    messagebox.showerror("Erro na Atualização", err)
+
+                threading.Thread(target=dl_worker, daemon=True).start()
+
+            btn_upd.configure(command=_do_update)
+            btn_upd.pack(side="right", padx=4, pady=6)
+        else:
+            ctk.CTkButton(
+                banner,
+                text="Abrir página",
+                font=FONT_SMALL,
+                fg_color=COLOR_ACCENT,
+                hover_color=COLOR_ACCENT_HOVER,
+                width=100,
+                height=28,
+                command=lambda: webbrowser.open(info["html_url"]),
+            ).pack(side="right", padx=4, pady=6)
 
     def _navigate(self, key: str, inspection_id: Optional[int] = None) -> None:
         for k, btn in self.nav_buttons.items():
@@ -184,6 +301,16 @@ class MainApp(ctk.CTk):
             w.destroy()
 
         if key == "dashboard":
+            cfg = self.db.get_company_config()
+            plan_tier = (cfg.get("plan_tier") or "AVALIACAO").strip().upper()
+            if not has_feature(plan_tier, "dashboard"):
+                messagebox.showinfo(
+                    "Recurso do Plano Profissional",
+                    "O Dashboard Gerencial por Cliente está disponível a partir do plano Profissional.\n\n"
+                    "Você pode ativar uma chave de upgrade em 'Empresa e Privacidade'.",
+                )
+                self._navigate("calendar")
+                return
             self.active_view = DashboardView(self.content_area, self.db, self.current_user)
             self.active_view.pack(fill="both", expand=True)
         elif key == "clients":

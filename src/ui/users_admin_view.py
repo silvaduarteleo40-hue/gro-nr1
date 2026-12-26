@@ -16,6 +16,7 @@ from src.config import (
     COLOR_TEXT_MUTED,
 )
 from src.database import Database
+from src.licensing import get_plan_spec
 from src.sync_service import CloudAutoSyncManager
 from src.ui.theme import FONT_BODY, FONT_BUTTON, FONT_SECTION, FONT_SMALL, FONT_TITLE
 
@@ -175,6 +176,19 @@ class UsersAdminView(ctk.CTkScrollableFrame):
             return
         if len(password) < 6:
             messagebox.showwarning("Senha curta", "A senha deve ter no mínimo 6 caracteres.")
+            return
+
+        # Respeita o limite de usuarios ativos do plano contratado (Chave de Ativacao)
+        cfg = self.db.get_company_config()
+        plan_tier = (cfg.get("plan_tier") or "AVALIACAO").strip().upper()
+        spec = get_plan_spec(plan_tier)
+        if self.db.count_active_users() >= int(spec["max_users"]):
+            messagebox.showwarning(
+                "Limite de usuários do plano",
+                f"Seu plano atual ({spec['label']}) permite até {spec['max_users']} usuário(s) ativo(s).\n\n"
+                "Para adicionar mais vistoriadores, ative uma chave do plano Profissional ou Consultoria Plus "
+                "em 'Empresa e Privacidade'.",
+            )
             return
         if create_cloud:
             if not email or "@" not in email:

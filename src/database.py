@@ -79,6 +79,10 @@ class Database:
             cfg_cols = [r["name"] for r in conn.execute("PRAGMA table_info(company_config)").fetchall()]
             if "max_return_days" not in cfg_cols:
                 conn.execute("ALTER TABLE company_config ADD COLUMN max_return_days INTEGER NOT NULL DEFAULT 30")
+            if "plan_tier" not in cfg_cols:
+                conn.execute("ALTER TABLE company_config ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'AVALIACAO'")
+            if "license_key" not in cfg_cols:
+                conn.execute("ALTER TABLE company_config ADD COLUMN license_key TEXT DEFAULT ''")
 
             insp_cols_ret = [r["name"] for r in conn.execute("PRAGMA table_info(inspections)").fetchall()]
             if "return_visit_date" not in insp_cols_ret:
@@ -470,6 +474,27 @@ class Database:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM company_config WHERE id = 1").fetchone()
             return dict(row) if row else {}
+
+    def update_license(self, license_key: str, plan_tier: str, actor: Optional[Dict[str, Any]] = None) -> None:
+        clean_key = (license_key or "").strip().upper()
+        clean_plan = (plan_tier or "AVALIACAO").strip().upper()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE company_config SET license_key = ?, plan_tier = ? WHERE id = 1",
+                (clean_key, clean_plan),
+            )
+        if actor:
+            self.log_action(
+                actor["id"],
+                actor["username"],
+                "ATIVAR_LICENCA",
+                f"Licença ativada para o plano {clean_plan} ({clean_key[:12]}...).",
+            )
+
+    def count_active_users(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE active = 1").fetchone()
+            return int(row["cnt"]) if row else 0
 
     def update_company_config(self, data: Dict[str, Any], actor: Optional[Dict[str, Any]] = None) -> None:
         try:

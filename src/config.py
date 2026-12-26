@@ -3,8 +3,9 @@ import sys
 
 APP_NAME = "GRO NR-1"
 APP_TITLE = "GRO NR-1 — Gerenciamento de Riscos Ocupacionais"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 LGPD_TERMS_VERSION = "2.0 (18/12/2026)"
+GITHUB_REPO = "silvaduarteleo40-hue/gro-nr1"
 
 # Configuracao padrao Nuvem / PWA (Modelo B SaaS Multi-Tenant)
 DEFAULT_PWA_URL = "https://silvaduarteleo40-hue.github.io/gro-nr1/"

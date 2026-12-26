@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS public.tenants (
     tech_role TEXT NOT NULL DEFAULT '',
     tech_registry TEXT NOT NULL DEFAULT '',
     max_return_days INTEGER NOT NULL DEFAULT 30 CHECK (max_return_days >= 1),
+    plan_tier TEXT NOT NULL DEFAULT 'PROFISSIONAL' CHECK (plan_tier IN ('ESSENCIAL', 'PROFISSIONAL', 'PLUS')),
+    license_key TEXT NOT NULL DEFAULT '',
     plan_status TEXT NOT NULL DEFAULT 'ATIVO' CHECK (plan_status IN ('ATIVO', 'SUSPENSO', 'CANCELADO')),
     active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -457,6 +459,10 @@ CREATE POLICY "storage_gro_delete_tenant_admin" ON storage.objects
         AND public.is_tenant_admin()
         AND (storage.foldername(name))[1] = public.current_tenant_id()::text
     );
+
+-- Migracao segura para bancos ja criados (adiciona plan_tier e license_key sem perder dados)
+ALTER TABLE public.tenants ADD COLUMN IF NOT EXISTS plan_tier TEXT NOT NULL DEFAULT 'PROFISSIONAL';
+ALTER TABLE public.tenants ADD COLUMN IF NOT EXISTS license_key TEXT NOT NULL DEFAULT '';
 
 -- ============================================================================
 -- EXEMPLO DE ONBOARDING DO 1o TENANT PILOTO (executar manualmente apos criar o usuario no Auth)
